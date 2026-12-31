@@ -13,7 +13,7 @@
 
 - Current chosen direction: **Queue Kindly** (spoken invocation candidate: `"queue kindly"`), kept configurable via `SKILL_DISPLAY_NAME` and `ask/interaction-model.json`.
 - Amazon US Alexa Skills search returned no results for `"Queue Kindly"`, which does **not** prove invocation availability, trademark clearance, or real-device recognition.
-- Existing Development skill `"Queue Kindly"` (`English (US)`, `Custom`, `Provision your own`) has `ask/interaction-model.json` saved (16 intents, 1 slot; STT/TTS text baseline only; `AudioPlayer` off; no endpoint, Beta invite, or publication enabled).
+- Existing Development skill `"Queue Kindly"` (`English (US)`, `Custom`, `Provision your own`) has `ask/interaction-model.json` saved (16 intents, 1 slot) and ASK APL enabled/saved for Hub Round and Landscape Small/Medium/Large; build #3 passed with zero displayed errors/warnings. This is only the Phase 1 text/STT/TTS/APL baseline; `AudioPlayer` and testing remain off, with no endpoint, Beta invite, or publication enabled.
 
 ## Voice Memo ("Queued Alexa Announce") Platform Feasibility & Open Questions
 
@@ -28,6 +28,7 @@
    - Official [AudioPlayer Interface Reference](https://developer.amazon.com/en-US/docs/alexa/custom-skills/audioplayer-interface-reference.html) supports `AAC/MP4` (`.m4a`), `MP3`, and `HLS` (16–384 kbps) over CA-trusted HTTPS:443 with no custom request headers (requiring short-lived, signed HTTPS URLs, e.g. HMAC-signed R2/Worker proxy URLs with `Cache-Control: no-store`).
    - Do **not** assume `AudioPlayer` is exempt from privacy/UGC policy requirements until Amazon answers the inquiry below.
    - Trade-offs: starting playback ends the active voice session (`shouldEndSession: true`); requires `AMAZON.PauseIntent` & `AMAZON.ResumeIntent` plus `PlaybackStarted`/`PlaybackFinished`/`PlaybackStopped`/`PlaybackFailed` handlers; `PlaybackFinished` must **never** auto-acknowledge a memo (explicit `Mark heard` remains mandatory).
+7. **Custom Triggers for Alexa Routines (developer preview; availability UNVERIFIED; NOT proof of dynamic private-memo playback):** Amazon's [Introduction to Custom Trigger for Routines](https://developer.amazon.com/en-US/docs/alexa/routines/introduction-to-custom-trigger-for-routines.html) describes custom triggers as a developer preview and invites developers who have already published a skill to contact Amazon. Availability to this unpublished skill is **unverified**. Custom triggers fire **customer-preconfigured routine actions** (making them only a potential future indicator/lamp alternative once published and approved), **not** proof of dynamic private voice-memo playback or policy compliance.
 
 ### Open Architectural Questions (Before Phase 2 Voice-Memo Implementation)
 
@@ -41,7 +42,7 @@
 
 Amazon's [Policy Requirements for an Alexa Skill](https://developer.amazon.com/en-US/docs/alexa/custom-skills/policy-requirements-for-an-alexa-skill.html) restrict unmoderated user-generated content (§11(e)). Below is the revised draft inquiry for operator review before sending to Amazon Developer Support:
 
-> **Subject:** Policy §11(e), voice capture, and AudioPlayer clarification for private, invite-only queued voice-memo and text household skill
+> **Subject:** Policy §11(e), voice capture, AudioPlayer, and deferred-playback clarification for private, invite-only household skill
 >
 > Hello Alexa Developer Support,
 >
@@ -49,15 +50,16 @@ Amazon's [Policy Requirements for an Alexa Skill](https://developer.amazon.com/e
 >
 > Intended functionality:
 > - **Private & invite-only:** Mutually consented contacts linked via OAuth 2.0 Account Linking exchange short **voice memos** and **text notes** (via Alexa STT/TTS or Echo Show typing). There is no public directory, public feed, broadcasting, or anonymous messaging.
-> - **Queued delivery & explicit acknowledgement:** Arrivals do not use Alexa Reminders (consistent with the Reminders Guidelines for shared devices and informed consent). Recipients review waiting items and explicitly mark each item heard. Any optional secondary alert (such as `AMAZON.MessageAlert.Activated` Proactive Events) would carry opt-in metadata/count only, never memo content.
+> - **Queued delivery & explicit acknowledgement:** Our baseline design uses silent arrival with recipient-pulled on-demand playback, and we are separately evaluating whether deferred automatic playback is supported and certifiable before deciding between the two. Arrivals do not use Alexa Reminders (consistent with the Reminders Guidelines for shared devices and informed consent). Recipients explicitly acknowledge each item (`Mark heard`). Any optional secondary alert (such as `AMAZON.MessageAlert.Activated` Proactive Events) would carry opt-in metadata/count only, never memo content.
 > - **No SSML `<audio>` for private memos:** Because the SSML Reference states `<audio>` MP3 files must not contain customer-specific or sensitive information, we plan **not** to use SSML `<audio>` for user voice memos.
 > - **Explicit review & safety controls:** Text notes require verbatim read-back and explicit confirmation (`Deliver` or screen tap). Users can block voice `Deliver` (touch/web only), suppress indicator lights in Focus Mode, disable urgent alerts completely (opt-in with hourly per-sender rate limits), block contacts, and revoke account linking or delete data. The skill states clearly that it is not a medical or emergency service.
 >
 > Questions before we finalize implementation and certification design:
 > 1. **Direct voice-memo capture on Echo:** Does Alexa Skills Kit currently provide any supported, certifiable mechanism for a custom skill to capture or record user voice-memo audio directly from an Echo device microphone, or is off-Echo authenticated companion recording (web/mobile client) required?
 > 2. **Policy §11(e) (UGC):** Under Alexa Skill Policy §11(e) regarding unmoderated user-generated content, is a closed, invite-only, mutually consented household skill supporting **both private voice memos and text notes** eligible for certification and publication? If so, what moderation, automated filtering (text/audio), reporting, or blocking controls are required?
-> 3. **`AudioPlayer` for private voice memos:** Is streaming private user-recorded voice memos on demand via the **`AudioPlayer` interface** over **short-lived, HMAC-signed HTTPS:443 URLs** (`Cache-Control: no-store`, CA-trusted TLS, no public listing) permitted under Amazon's AudioPlayer and privacy policies?
-> 4. **Certification / Account Linking:** Are there additional certification or Account Linking test requirements for a private invite-only household messaging skill?
+> 3. **On-demand `AudioPlayer` for private voice memos:** For recipient-pulled on-demand playback, is streaming private user-recorded voice memos via the **`AudioPlayer` interface** over **short-lived, HMAC-signed HTTPS:443 URLs** (`Cache-Control: no-store`, CA-trusted TLS, no public listing) permitted under Amazon's AudioPlayer and privacy policies?
+> 4. **Deferred automatic playback (unselected candidate — evidence check before deciding):** We are weighing silent arrival with recipient-pulled playback against deferred automatic playback (for example, automatically playing queued private messages at a scheduled release time or when a user exits Focus Mode). Without assuming it is selected, does ASK currently provide any supported, certifiable mechanism for deferred automatic playback of queued private voice memos or text notes on Echo devices?
+> 5. **Certification / Account Linking:** Are there additional certification or Account Linking test requirements for a private invite-only household messaging skill?
 >
 > Thank you for clarifying before we finalize our implementation and certification plan.
 
