@@ -14,6 +14,7 @@
 - Current chosen direction: **Queue Kindly** (spoken invocation candidate: `"queue kindly"`), kept configurable via `SKILL_DISPLAY_NAME` and `ask/interaction-model.json`.
 - Amazon US Alexa Skills search returned no results for `"Queue Kindly"`, which does **not** prove invocation availability, trademark clearance, or real-device recognition.
 - Existing Development skill `"Queue Kindly"` (`English (US)`, `Custom`, `Provision your own`) has `ask/interaction-model.json` saved (16 intents, 1 slot) and ASK APL enabled/saved for Hub Round and Landscape Small/Medium/Large; build #3 passed with zero displayed errors/warnings. This is only the Phase 1 text/STT/TTS/APL baseline; `AudioPlayer` and testing remain off, with no endpoint, Beta invite, or publication enabled.
+- **ASK Validation & P&C console progress (2026-12-31):** `Certification > Validation` auto-ran and reported 7 fixes (5 P&C answers + 2 English US icons). Following operator legal confirmation, the **Export Compliance** checkbox was checked and saved, and P&C answers (`Purchases: No`, `Shopping Actions: No`, `Personal Information: Yes`, `Children <13: No`, `Advertising: No`) were saved. Testing instructions note endpoint and Account Linking are not yet configured. **Store Preview** is in progress (one-sentence draft entered; Chrome stalled partway through detailed draft; icons exported locally only and not uploaded).
 - **Beta Testing vs Formal Certification (Amazon docs verified 2026-12-31):**
   - **No certification is required to start a Beta**, although the build and required Distribution fields must be complete and **Certification → Validation** must pass.
   - **Amazon no longer emails testers automatically**; the operator shares the Beta invite link manually with each invited Amazon account.
@@ -103,7 +104,8 @@ Amazon's [Policy Requirements for an Alexa Skill](https://developer.amazon.com/e
 - [x] Short-lived HMAC-signed HTTPS:443 URLs (`/media/audio/:id`, `Range` `206`/`416`, `Cache-Control: no-store`, `nosniff`) plus session-authenticated `/api/drafts/audio` and `/api/messages/:id/audio` (never auto-acknowledge).
 - [x] ASK `AudioPlayer.Play` directive (never SSML `<audio>`), `AMAZON.PauseIntent`/`AMAZON.ResumeIntent` (`ask/interaction-model-audioplayer.json`, 18 intents), `AudioPlayer.*` no-auto-ack handlers, `PlaybackController.*` directive-only handlers, and cross-account token replay protection.
 - [x] Public `/privacy` and `/terms` pages (Distribution/Validation prerequisites) and web UI voice-memo upload + feature-detected `MediaRecorder` compose.
-- [x] Orphan draft blob cleanup on overwrite/cancel and `pruneExpired()` deletion of acknowledged audio blobs (unread memos preserved).
+- [x] Orphan draft blob cleanup on overwrite/cancel and `pruneExpired()` deletion of acknowledged audio blobs (unread memos and shared household-announce blobs preserved while any copy remains referenced).
+- [x] Multi-recipient household queued announce (`recipientId: 'all'` / `draft_recipients` sharing one `audioKey` across independent recipient rows), optional `X-QK-Transcript` header/export, Echo Show APL `Play memo` touch action (silent launch of `AudioPlayer.Play`, never auto-acks), and voice `MarkHeardIntent` remaining-count readback.
 - [ ] Confirm silent recipient-pulled vs deferred auto-announce delivery choice.
 - [ ] Choose browser audio format / transcoding strategy (`WebM/Opus` -> `MP3`/`AAC/M4A` for Chrome/Android Echo playback).
 - [ ] Optional opt-in transcription for accessibility / silent Echo Show reading.

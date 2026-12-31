@@ -214,6 +214,13 @@ export const APP_JS = `
     var recSelect = document.getElementById('recipient');
     var prevVal = recSelect.value;
     clearEl(recSelect);
+    if (data.contacts.length > 1) {
+      var allOpt = document.createElement('option');
+      allOpt.value = 'all';
+      allOpt.textContent = 'All household contacts (Queued Announce — ' + data.contacts.length + ')';
+      if (prevVal === 'all') allOpt.selected = true;
+      recSelect.appendChild(allOpt);
+    }
     data.contacts.forEach(function (c) {
       var opt = document.createElement('option');
       opt.value = c.id;

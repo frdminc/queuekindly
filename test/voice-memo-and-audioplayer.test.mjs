@@ -688,3 +688,175 @@ test('Both ASK interaction models parse validly with expected intent counts', ()
   assert.ok(apNames.includes('AMAZON.PauseIntent'));
   assert.ok(apNames.includes('AMAZON.ResumeIntent'));
 });
+
+test('Multi-recipient queued household announce, shared-blob prune safety, APL Play memo, MarkHeard count, and transcript export', async (t) => {
+  const dir = tempDir(t);
+  let nowMs = 1_700_000_000_000;
+  const pki = createTestAskPki({ nowMs });
+  const skillId = 'amzn1.ask.skill.announce-test';
+
+  const srv = createNodeServer({
+    dbPath: path.join(dir, 'qk.sqlite'),
+    audioDir: path.join(dir, 'audio'),
+    audioSigningSecret: 'announce-audio-hmac-secret-123456',
+    publicOrigin: 'https://staging.example.invalid',
+    host: '127.0.0.1',
+    port: 0,
+    displayName: 'Queue Kindly',
+    allowedSkillIds: [skillId],
+    cookieSecure: false,
+    askVerifierOpts: {
+      fetchCertChain: async () => pki.validChainPem,
+      rootCerts: [pki.rootPem],
+    },
+    now: () => nowMs,
+    logFn: () => {},
+  });
+
+  const alice = srv.domain.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const bob = srv.domain.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123', urgentOptIn: true });
+  const carol = srv.domain.createPrincipal({ handle: 'carol', displayName: 'Carol', password: 'carol-password-123', urgentOptIn: false });
+  srv.domain.addContact(alice.id, bob.id, 'Bob', { setDefault: true });
+  srv.domain.addContact(alice.id, carol.id, 'Carol', { setDefault: false });
+  srv.domain.addContact(bob.id, alice.id, 'Alice', { setDefault: true });
+  srv.domain.addContact(carol.id, alice.id, 'Alice', { setDefault: true });
+
+  const client = { clientId: 'alexa-test', redirectUri: 'https://layla.amazon.com/api/skill/link/TEST' };
+  const tokA = srv.domain.exchangeOAuthCode({ code: srv.domain.createOAuthCode({ principalId: alice.id, ...client }), ...client }).access_token;
+  const tokB = srv.domain.exchangeOAuthCode({ code: srv.domain.createOAuthCode({ principalId: bob.id, ...client }), ...client }).access_token;
+
+  const addr = await srv.listen();
+  t.after(async () => {
+    try { await srv.close(); } catch {}
+  });
+  const base = `http://127.0.0.1:${addr.port}`;
+  const aliceWeb = await loginAndCsrf(base, 'alice', 'alice-password-123');
+  const bobWeb = await loginAndCsrf(base, 'bob', 'bob-password-123');
+
+  // Urgent queued announce to 'all' MUST fail closed (403) because Carol has NOT opted in to urgent.
+  const badUrgent = await fetch(`${base}/api/drafts/voice-memo`, {
+    method: 'POST',
+    headers: {
+      Cookie: aliceWeb.cookie,
+      'X-CSRF-Token': aliceWeb.csrf,
+      'Content-Type': 'application/octet-stream',
+      'X-QK-Recipient-Id': 'all',
+      'X-QK-Urgent': '1',
+    },
+    body: makeMp3Bytes(64),
+  });
+  assert.equal(badUrgent.status, 403);
+
+  // Non-urgent queued announce voice memo to 'all' with optional transcript succeeds.
+  const upAll = await fetch(`${base}/api/drafts/voice-memo`, {
+    method: 'POST',
+    headers: {
+      Cookie: aliceWeb.cookie,
+      'X-CSRF-Token': aliceWeb.csrf,
+      'Content-Type': 'application/octet-stream',
+      'X-QK-Recipient-Id': 'all',
+      'X-QK-Transcript': encodeURIComponent('Dinner is on the table'),
+    },
+    body: makeMp3Bytes(72),
+  });
+  assert.equal(upAll.status, 200);
+  const upAllJson = await upAll.json();
+  assert.equal(upAllJson.draft.recipientIds.length, 2);
+  assert.match(upAllJson.draft.recipientLabel, /^All household \(2\):/);
+
+  const delAll = await (
+    await fetch(`${base}/api/drafts/deliver`, {
+      method: 'POST',
+      headers: { Cookie: aliceWeb.cookie, 'X-CSRF-Token': aliceWeb.csrf, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        draftId: upAllJson.draft.id,
+        revision: upAllJson.draft.revision,
+        nonce: upAllJson.draft.nonce,
+      }),
+    })
+  ).json();
+  assert.equal(delAll.status, 'sent');
+  assert.equal(delAll.messageIds.length, 2);
+  assert.equal(srv.domain.getInbox(bob.id).length, 1);
+  assert.equal(srv.domain.getInbox(carol.id).length, 1);
+  assert.equal(srv.domain.getIndicatorState(bob.id).desiredState, 'yellow');
+  assert.equal(srv.domain.getIndicatorState(carol.id).desiredState, 'yellow');
+
+  const bobMemo = srv.domain.getInbox(bob.id)[0];
+  const carolMemo = srv.domain.getInbox(carol.id)[0];
+  assert.equal(bobMemo.audioKey, carolMemo.audioKey);
+  assert.equal(bobMemo.transcript, 'Dinner is on the table');
+  const sharedKey = bobMemo.audioKey;
+
+  // Transcript appears in recipient's /api/export.
+  const bobExport = await (await fetch(`${base}/api/export`, { headers: { Cookie: bobWeb.cookie } })).json();
+  assert.equal(bobExport.pendingInbox[0].transcript, 'Dinner is on the table');
+
+  // APL read view shows 'Play memo' button when AudioPlayer + signing are active; tapping ['play', id] launches AudioPlayer.Play silently.
+  const makeAplEnv = (token, req) => ({
+    version: '1.0',
+    session: { sessionId: 'apl-s', application: { applicationId: skillId }, user: { userId: 'u', accessToken: token } },
+    context: {
+      System: {
+        application: { applicationId: skillId },
+        user: { userId: 'u', accessToken: token },
+        device: { supportedInterfaces: { 'Alexa.Presentation.APL': {}, AudioPlayer: {} } },
+      },
+    },
+    request: { timestamp: new Date(nowMs).toISOString(), ...req },
+  });
+
+  const readTouch = await (
+    await signAskPost(base, pki, skillId, nowMs, makeAplEnv(tokB, { type: 'Alexa.Presentation.APL.UserEvent', requestId: 'r-apl-read', arguments: ['read'] }))
+  ).json();
+  assert.equal(readTouch.response.outputSpeech, undefined);
+  assert.match(JSON.stringify(readTouch.response.directives[0].document), /"Play memo"/);
+
+  const playTouch = await (
+    await signAskPost(base, pki, skillId, nowMs, makeAplEnv(tokB, { type: 'Alexa.Presentation.APL.UserEvent', requestId: 'r-apl-play', arguments: ['play', bobMemo.id] }))
+  ).json();
+  assert.equal(playTouch.response.outputSpeech, undefined);
+  assert.equal(playTouch.response.shouldEndSession, true);
+  assert.equal(playTouch.response.directives[0].type, 'AudioPlayer.Play');
+  assert.ok(srv.domain.getInbox(bob.id)[0].offeredAt !== null);
+  assert.equal(srv.domain.getInbox(bob.id)[0].acknowledgedAt, null);
+
+  // Cross-user APL ['play', bobMemo.id] by Alice MUST fail safely.
+  const crossPlay = await (
+    await signAskPost(base, pki, skillId, nowMs, makeAplEnv(tokA, { type: 'Alexa.Presentation.APL.UserEvent', requestId: 'r-apl-cross', arguments: ['play', bobMemo.id] }))
+  ).json();
+  assert.equal(crossPlay.response.directives[0].type, 'Alexa.Presentation.APL.RenderDocument');
+  assert.equal(crossPlay.response.directives[0].datasources.viewData.statusBanner, 'Not available.');
+
+  // Queue a second text note to Bob so MarkHeardIntent reports remaining count.
+  srv.domain.saveDraft(alice.id, { text: 'Second note', recipientId: bob.id, mode: 'web' });
+  const d2 = srv.domain.getDraft(alice.id);
+  srv.domain.deliverDraft(alice.id, { mode: 'web', draftId: d2.id, revision: d2.revision, nonce: d2.nonce });
+
+  const mark1 = await (
+    await signAskPost(base, pki, skillId, nowMs, makeAplEnv(tokB, { type: 'IntentRequest', requestId: 'r-mh-1', intent: { name: 'MarkHeardIntent', slots: {} } }))
+  ).json();
+  assert.match(mark1.response.outputSpeech.ssml, /Marked heard\. 1 waiting\./);
+
+  await signAskPost(base, pki, skillId, nowMs, makeAplEnv(tokB, { type: 'IntentRequest', requestId: 'r-list-2', intent: { name: 'ListenIntent', slots: {} } }));
+  const mark2 = await (
+    await signAskPost(base, pki, skillId, nowMs, makeAplEnv(tokB, { type: 'IntentRequest', requestId: 'r-mh-2', intent: { name: 'MarkHeardIntent', slots: {} } }))
+  ).json();
+  assert.match(mark2.response.outputSpeech.ssml, /<speak>Marked heard\.<\/speak>/);
+
+  // Shared-blob prune safety: advance 100d while Carol's copy is still UNREAD -> blob MUST survive!
+  nowMs += 100 * 86_400_000;
+  const p1 = srv.domain.pruneExpired();
+  assert.equal(p1.ackMessages, 2);
+  assert.deepEqual(p1.prunedAudioKeys, []);
+  assert.ok(await srv.audioStore.get(sharedKey));
+
+  // Once Carol acknowledges and retention passes, shared blob IS eligible for deletion.
+  srv.domain.acknowledgeMessageById(carol.id, carolMemo.id);
+  nowMs += 100 * 86_400_000;
+  const p2 = srv.domain.pruneExpired();
+  assert.equal(p2.ackMessages, 1);
+  assert.deepEqual(p2.prunedAudioKeys, [sharedKey]);
+  for (const k of p2.prunedAudioKeys) await srv.audioStore.delete(k);
+  assert.equal(await srv.audioStore.get(sharedKey), null);
+});

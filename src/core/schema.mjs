@@ -14,6 +14,7 @@ export const TABLE_ORDER = Object.freeze([
   'web_sessions',
   'messages',
   'drafts',
+  'draft_recipients',
   'cursors',
   'receipts',
   'indicator_targets',
@@ -125,6 +126,11 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     nonce TEXT NOT NULL,
     confirmed_until INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS draft_recipients (
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    recipient_id TEXT NOT NULL REFERENCES principals(id),
+    PRIMARY KEY (principal_id, recipient_id)
   )`,
   `CREATE TABLE IF NOT EXISTS cursors (
     principal_id TEXT PRIMARY KEY REFERENCES principals(id),

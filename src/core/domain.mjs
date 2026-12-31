@@ -261,6 +261,21 @@ export function createDomain(store, opts = {}) {
     return p ? p.display_name : 'Contact';
   }
 
+  /**
+   * Resolve draft recipients (multi-recipient household announce or single fallback).
+   * @param {string} principalId
+   * @param {string | null | undefined} fallbackRecipientId
+   * @returns {string[]}
+   */
+  function getDraftRecipientIds(principalId, fallbackRecipientId) {
+    const rows = store.all(
+      `SELECT recipient_id FROM draft_recipients WHERE principal_id = ? ORDER BY recipient_id ASC`,
+      [principalId],
+    );
+    if (rows.length > 0) return rows.map((r) => r.recipient_id);
+    return fallbackRecipientId ? [fallbackRecipientId] : [];
+  }
+
   return {
     now,
     computeDesiredIndicator,
@@ -671,12 +686,20 @@ export function createDomain(store, opts = {}) {
     getDraft(principalId) {
       const row = store.get(`SELECT * FROM drafts WHERE principal_id = ?`, [principalId]);
       if (!row) return null;
+      const recipientIds = getDraftRecipientIds(principalId, row.recipient_id);
+      const recipientLabels = recipientIds.map((rid) => labelForContact(principalId, rid));
+      const recipientLabel =
+        recipientIds.length > 1
+          ? `All household (${recipientIds.length}): ${recipientLabels.join(', ')}`
+          : recipientLabels[0] ?? 'Contact';
       return {
         principalId: row.principal_id,
         id: row.id,
         revision: Number(row.revision),
         recipientId: row.recipient_id,
-        recipientLabel: labelForContact(principalId, row.recipient_id),
+        recipientIds,
+        recipientLabels,
+        recipientLabel,
         text: row.text,
         kind: row.kind ?? 'text',
         audioKey: row.audio_key ?? null,
@@ -697,6 +720,7 @@ export function createDomain(store, opts = {}) {
 
     /**
      * Save or revise a draft and open a fresh 30-second confirmation window.
+     * Supports single recipient, explicit recipientIds array, or recipientId === 'all' (queued household announce).
      * @param {string} principalId
      * @param {{
      *   text?: string,
@@ -706,6 +730,7 @@ export function createDomain(store, opts = {}) {
      *   audioDurationMs?: number | null,
      *   transcript?: string | null,
      *   recipientId?: string | null,
+     *   recipientIds?: string[],
      *   urgent?: boolean,
      *   mode: 'voice' | 'touch' | 'web',
      *   sessionId?: string | null,
@@ -751,17 +776,45 @@ export function createDomain(store, opts = {}) {
       return store.transaction(() => {
         const sender = getPrincipalRow(principalId);
         if (!sender) throw new DomainError('not_found', 'Sender not found.', 404);
-        const recipientId = input.recipientId ?? sender.default_recipient_id;
-        if (!recipientId || !getActiveContact(principalId, recipientId)) {
-          throw new DomainError('invalid_recipient', 'Choose an active contact as recipient.', 403);
+        /** @type {string[]} */
+        let targetRecipientIds = [];
+        if (Array.isArray(input.recipientIds) && input.recipientIds.length > 0) {
+          targetRecipientIds = [...new Set(input.recipientIds.filter((r) => typeof r === 'string' && r.length > 0))].sort();
+        } else if (input.recipientId === 'all') {
+          targetRecipientIds = store
+            .all(
+              `SELECT contact_id FROM contacts WHERE owner_id = ? AND status = 'active' ORDER BY contact_id ASC`,
+              [principalId],
+            )
+            .map((r) => r.contact_id);
+        } else {
+          const single = input.recipientId ?? sender.default_recipient_id;
+          if (single) targetRecipientIds = [single];
+        }
+        if (targetRecipientIds.length === 0) {
+          throw new DomainError('invalid_recipient', 'Choose at least one active contact as recipient.', 403);
+        }
+        for (const rid of targetRecipientIds) {
+          if (!getActiveContact(principalId, rid)) {
+            throw new DomainError('invalid_recipient', 'Choose only active contacts as recipients.', 403);
+          }
         }
         const urgent = Boolean(input.urgent);
         if (urgent) {
-          const recipient = getPrincipalRow(recipientId);
-          if (!recipient || recipient.urgent_opt_in !== 1) {
-            throw new DomainError('urgent_not_opted_in', 'Recipient has not opted in to urgent alerts.', 403);
+          for (const rid of targetRecipientIds) {
+            const recipient = getPrincipalRow(rid);
+            if (!recipient || recipient.urgent_opt_in !== 1) {
+              throw new DomainError(
+                'urgent_not_opted_in',
+                targetRecipientIds.length > 1
+                  ? 'One or more recipients have not opted in to urgent alerts.'
+                  : 'Recipient has not opted in to urgent alerts.',
+                403,
+              );
+            }
           }
         }
+        const primaryRecipientId = targetRecipientIds[0];
         const existing = store.get(`SELECT * FROM drafts WHERE principal_id = ?`, [principalId]);
         const draftId = existing ? existing.id : randomUUID();
         const revision = existing ? Number(existing.revision) + 1 : 1;
@@ -790,7 +843,7 @@ export function createDomain(store, opts = {}) {
             principalId,
             draftId,
             revision,
-            recipientId,
+            primaryRecipientId,
             body,
             kind,
             audioKey,
@@ -805,6 +858,13 @@ export function createDomain(store, opts = {}) {
             ts,
           ],
         );
+        store.run(`DELETE FROM draft_recipients WHERE principal_id = ?`, [principalId]);
+        for (const rid of targetRecipientIds) {
+          store.run(
+            `INSERT INTO draft_recipients (principal_id, recipient_id) VALUES (?, ?)`,
+            [principalId, rid],
+          );
+        }
         return this.getDraft(principalId);
       });
     },
@@ -817,6 +877,7 @@ export function createDomain(store, opts = {}) {
     reviewExistingDraft(principalId, input) {
       const existing = store.get(`SELECT * FROM drafts WHERE principal_id = ?`, [principalId]);
       if (!existing) return null;
+      const recipientIds = getDraftRecipientIds(principalId, existing.recipient_id);
       return this.saveDraft(principalId, {
         text: existing.text,
         kind: existing.kind ?? 'text',
@@ -828,6 +889,7 @@ export function createDomain(store, opts = {}) {
             : Number(existing.audio_duration_ms),
         transcript: existing.transcript ?? null,
         recipientId: existing.recipient_id,
+        recipientIds,
         urgent: existing.urgent === 1,
         mode: input.mode,
         sessionId: input.sessionId ?? null,
@@ -856,7 +918,10 @@ export function createDomain(store, opts = {}) {
 
     /** @param {string} principalId */
     discardDraft(principalId) {
-      return store.run(`DELETE FROM drafts WHERE principal_id = ?`, [principalId]).changes > 0;
+      return store.transaction(() => {
+        store.run(`DELETE FROM draft_recipients WHERE principal_id = ?`, [principalId]);
+        return store.run(`DELETE FROM drafts WHERE principal_id = ?`, [principalId]).changes > 0;
+      });
     },
 
     /**
@@ -905,55 +970,76 @@ export function createDomain(store, opts = {}) {
           }
         }
 
-        if (!getActiveContact(principalId, draft.recipient_id)) {
+        const recipientIds = getDraftRecipientIds(principalId, draft.recipient_id);
+        if (recipientIds.length === 0) {
           return { status: 'invalid_recipient', reason: 'contact_not_active' };
+        }
+        for (const rid of recipientIds) {
+          if (!getActiveContact(principalId, rid)) {
+            return { status: 'invalid_recipient', reason: 'contact_not_active' };
+          }
         }
 
         if (draft.urgent === 1) {
-          const recipient = getPrincipalRow(draft.recipient_id);
-          if (!recipient || recipient.urgent_opt_in !== 1) {
-            return { status: 'urgent_blocked', reason: 'not_opted_in' };
+          for (const rid of recipientIds) {
+            const recipient = getPrincipalRow(rid);
+            if (!recipient || recipient.urgent_opt_in !== 1) {
+              return { status: 'urgent_blocked', reason: 'not_opted_in' };
+            }
+            const recent = store.get(
+              `SELECT COUNT(*) AS cnt FROM urgent_events WHERE sender_id = ? AND recipient_id = ? AND created_at >= ?`,
+              [principalId, rid, ts - URGENT_WINDOW_MS],
+            );
+            if (Number(recent?.cnt ?? 0) >= Number(recipient.urgent_max_per_hour)) {
+              return { status: 'urgent_rate_limited', reason: 'hourly_limit' };
+            }
           }
-          const recent = store.get(
-            `SELECT COUNT(*) AS cnt FROM urgent_events WHERE sender_id = ? AND recipient_id = ? AND created_at >= ?`,
-            [principalId, draft.recipient_id, ts - URGENT_WINDOW_MS],
-          );
-          if (Number(recent?.cnt ?? 0) >= Number(recipient.urgent_max_per_hour)) {
-            return { status: 'urgent_rate_limited', reason: 'hourly_limit' };
-          }
-          store.run(
-            `INSERT INTO urgent_events (id, sender_id, recipient_id, created_at) VALUES (?, ?, ?, ?)`,
-            [randomUUID(), principalId, draft.recipient_id, ts],
-          );
         }
 
-        const messageId = randomUUID();
-        store.run(
-          `INSERT INTO messages (id, from_id, to_id, text, kind, audio_key, audio_mime, audio_duration_ms, transcript, urgent, queued_at, offered_at, acknowledged_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
-          [
-            messageId,
-            principalId,
-            draft.recipient_id,
-            draft.text,
-            draft.kind ?? 'text',
-            draft.audio_key ?? null,
-            draft.audio_mime ?? null,
-            draft.audio_duration_ms ?? null,
-            draft.transcript ?? null,
-            draft.urgent,
-            ts,
-          ],
-        );
+        /** @type {string[]} */
+        const messageIds = [];
+        /** @type {any[]} */
+        const indicators = [];
+        for (const rid of recipientIds) {
+          if (draft.urgent === 1) {
+            store.run(
+              `INSERT INTO urgent_events (id, sender_id, recipient_id, created_at) VALUES (?, ?, ?, ?)`,
+              [randomUUID(), principalId, rid, ts],
+            );
+          }
+          const messageId = randomUUID();
+          store.run(
+            `INSERT INTO messages (id, from_id, to_id, text, kind, audio_key, audio_mime, audio_duration_ms, transcript, urgent, queued_at, offered_at, acknowledged_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
+            [
+              messageId,
+              principalId,
+              rid,
+              draft.text,
+              draft.kind ?? 'text',
+              draft.audio_key ?? null,
+              draft.audio_mime ?? null,
+              draft.audio_duration_ms ?? null,
+              draft.transcript ?? null,
+              draft.urgent,
+              ts,
+            ],
+          );
+          messageIds.push(messageId);
+          indicators.push(reconcileIndicator(rid, ts));
+        }
+        store.run(`DELETE FROM draft_recipients WHERE principal_id = ?`, [principalId]);
         store.run(`DELETE FROM drafts WHERE principal_id = ?`, [principalId]);
-        const indicator = reconcileIndicator(draft.recipient_id, ts);
         return {
           status: 'sent',
-          messageId,
-          recipientId: draft.recipient_id,
+          messageId: messageIds[0],
+          messageIds,
+          recipientId: recipientIds[0],
+          recipientIds,
           kind: draft.kind ?? 'text',
           urgent: draft.urgent === 1,
-          indicator,
+          indicator: indicators[0],
+          indicators,
         };
       });
     },
@@ -1086,6 +1172,33 @@ export function createDomain(store, opts = {}) {
     getCursor(principalId) {
       const row = store.get(`SELECT message_id FROM cursors WHERE principal_id = ?`, [principalId]);
       return row?.message_id ?? null;
+    },
+
+    /**
+     * Set cursor and mark offered_at (if unset) for an unacknowledged recipient message.
+     * NEVER sets acknowledged_at.
+     * @param {string} principalId
+     * @param {string} messageId
+     */
+    setCursorAndOffer(principalId, messageId) {
+      const ts = now();
+      return store.transaction(() => {
+        const msg = store.get(
+          `SELECT * FROM messages WHERE id = ? AND to_id = ? AND acknowledged_at IS NULL`,
+          [messageId, principalId],
+        );
+        if (!msg) return null;
+        store.run(
+          `INSERT INTO cursors (principal_id, message_id, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(principal_id) DO UPDATE SET message_id = excluded.message_id, updated_at = excluded.updated_at`,
+          [principalId, msg.id, ts],
+        );
+        if (msg.offered_at === null) {
+          store.run(`UPDATE messages SET offered_at = ? WHERE id = ?`, [ts, msg.id]);
+        }
+        return this.getMessageForPrincipal(principalId, msg.id);
+      });
     },
 
     /**
@@ -1293,13 +1406,15 @@ export function createDomain(store, opts = {}) {
           `SELECT DISTINCT audio_key FROM messages WHERE acknowledged_at IS NOT NULL AND acknowledged_at < ? AND audio_key IS NOT NULL`,
           [ackCutoff],
         );
-        const prunedAudioKeys = prunedAudioRows
+        const candidateAudioKeys = prunedAudioRows
           .map((r) => r.audio_key)
           .filter((k) => typeof k === 'string' && k.length > 0);
         const ackMessages = store.run(
           `DELETE FROM messages WHERE acknowledged_at IS NOT NULL AND acknowledged_at < ?`,
           [ackCutoff],
         ).changes;
+        // Shared household-announce blobs must remain intact while ANY copy is still referenced.
+        const prunedAudioKeys = candidateAudioKeys.filter((k) => !this.isAudioKeyReferenced(k));
         const outbox = store.run(
           `DELETE FROM indicator_outbox WHERE status IN ('delivered', 'superseded', 'failed') AND completed_at IS NOT NULL AND completed_at < ?`,
           [ts - 7 * 86_400_000],
@@ -1328,6 +1443,8 @@ export function createDomain(store, opts = {}) {
               id: draft.id,
               revision: draft.revision,
               recipientId: draft.recipientId,
+              recipientIds: draft.recipientIds,
+              recipientLabels: draft.recipientLabels,
               recipientLabel: draft.recipientLabel,
               text: draft.text,
               kind: draft.kind,

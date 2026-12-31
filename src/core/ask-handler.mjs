@@ -131,7 +131,7 @@ function buildResponse(speech, opts = {}) {
  * @param {ReturnType<import('./domain.mjs').createDomain>} domain
  * @param {any} principal
  * @param {string} view
- * @param {{ displayName: string, statusBanner?: string, message?: any, draft?: any }} opts
+ * @param {{ displayName: string, statusBanner?: string, message?: any, draft?: any, canPlayMemo?: boolean }} opts
  */
 function buildAplDirective(domain, principal, view, opts) {
   const pending = domain.getInbox(principal.id);
@@ -246,17 +246,25 @@ function buildAplDirective(domain, principal, view, opts) {
   } else if (effectiveView === 'read' && opts.message) {
     items.push(dynText('${viewData.senderHeading}', '26dp', '#E2E8F0'));
     items.push(dynText('${viewData.messageText}', '30dp', '#FFFFFF'));
+    const readButtons = opts.canPlayMemo
+      ? [
+          makeButton('Play memo', ['play', opts.message.id]),
+          makeButton('Mark heard', ['ack', opts.message.id]),
+          makeButton('Next message', ['next', opts.message.id]),
+          makeButton('Back', ['home']),
+        ]
+      : [
+          makeButton('Mark heard', ['ack', opts.message.id]),
+          makeButton('Next message', ['next', opts.message.id]),
+          makeButton('Back', ['home']),
+        ];
     items.push({
       type: 'Container',
       direction: 'row',
       wrap: 'wrap',
       spacing: '12dp',
       justifyContent: 'center',
-      items: [
-        makeButton('Mark heard', ['ack', opts.message.id]),
-        makeButton('Next message', ['next', opts.message.id]),
-        makeButton('Back', ['home']),
-      ],
+      items: readButtons,
     });
   } else {
     // Idle/home view NEVER exposes private note bodies.
@@ -391,8 +399,20 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
   const show = supportsAPL(envelope);
   const canAudio = supportsAudioPlayer(envelope);
   const buildAudioUrl = typeof opts.buildAudioUrl === 'function' ? opts.buildAudioUrl : null;
-  const apl = (/** @type {string} */ view, extra = {}) =>
-    show ? buildAplDirective(domain, principal, view, { displayName, ...extra }) : null;
+  const apl = (/** @type {string} */ view, extra = {}) => {
+    if (!show) return null;
+    const canPlayMemo =
+      extra.canPlayMemo ??
+      Boolean(
+        extra.message &&
+          extra.message.toId === principal.id &&
+          extra.message.kind === 'voice_memo' &&
+          canAudio &&
+          isEchoPlayableAudioMime(extra.message.audioMime) &&
+          buildAudioUrl,
+      );
+    return buildAplDirective(domain, principal, view, { displayName, ...extra, canPlayMemo });
+  };
 
   /**
    * Resume/play a voice memo belonging strictly to principal as recipient.
@@ -538,6 +558,35 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
                 statusBanner: res.pendingCount > 0 ? `End. ${res.pendingCount} waiting.` : 'No messages.',
               }),
             });
+          }
+          break;
+        }
+        case 'play': {
+          const msgId = typeof args[0] === 'string' ? args[0] : null;
+          const msg = msgId ? domain.getMessageForPrincipal(principal.id, msgId) : null;
+          const url =
+            msg &&
+            msg.toId === principal.id &&
+            msg.kind === 'voice_memo' &&
+            canAudio &&
+            isEchoPlayableAudioMime(msg.audioMime) &&
+            buildAudioUrl
+              ? buildAudioUrl(msg)
+              : null;
+          if (msg && url) {
+            if (msg.acknowledgedAt === null) {
+              domain.setCursorAndOffer(principal.id, msg.id);
+            }
+            // Silent touch launch of AudioPlayer.Play (no outputSpeech, ends voice session).
+            reply = {
+              version: '1.0',
+              response: {
+                directives: [buildAudioPlayDirective(msg, url, displayName, 0)],
+                shouldEndSession: true,
+              },
+            };
+          } else {
+            reply = buildResponse('', { visual: apl('home', { statusBanner: 'Not available.' }) });
           }
           break;
         }
@@ -746,7 +795,8 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
       case 'MarkHeardIntent': {
         const res = domain.acknowledgeMessage(principal.id);
         if (res.status === 'acknowledged') {
-          reply = buildResponse('Marked heard.', {
+          const remaining = domain.getInbox(principal.id).length;
+          reply = buildResponse(remaining > 0 ? `Marked heard. ${remaining} waiting.` : 'Marked heard.', {
             listen: !show,
             visual: apl('home', { statusBanner: 'Marked heard.' }),
           });

@@ -331,6 +331,8 @@ export function createAppHandler(opts) {
             revision: draft.revision,
             nonce: draft.nonce,
             recipientId: draft.recipientId,
+            recipientIds: draft.recipientIds,
+            recipientLabels: draft.recipientLabels,
             recipientLabel: draft.recipientLabel,
             text: draft.text,
             kind: draft.kind,
@@ -749,6 +751,7 @@ export function createAppHandler(opts) {
           const urgent = urgentRaw === '1' || urgentRaw === 'true';
           const durRaw = request.headers.get('x-qk-duration-ms');
           const caption = decodeHeaderText(request.headers.get('x-qk-caption'));
+          const transcriptRaw = decodeHeaderText(request.headers.get('x-qk-transcript'));
           const oldAudioKey = domain.getDraft(pid)?.audioKey ?? null;
           const newAudioKey = buildAudioKey(pid, randomUUID(), fmt.ext);
 
@@ -760,6 +763,7 @@ export function createAppHandler(opts) {
               audioKey: newAudioKey,
               audioMime: fmt.mime,
               audioDurationMs: durRaw !== null && durRaw !== '' ? Number(durRaw) : null,
+              transcript: transcriptRaw || null,
               text: caption,
               recipientId,
               urgent,
@@ -782,6 +786,7 @@ export function createAppHandler(opts) {
           const draft = domain.saveDraft(pid, {
             text: body.text,
             recipientId: body.recipientId || undefined,
+            recipientIds: Array.isArray(body.recipientIds) ? body.recipientIds : undefined,
             urgent: Boolean(body.urgent),
             mode: 'web',
           });
