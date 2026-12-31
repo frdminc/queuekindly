@@ -1,0 +1,118 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "queue kindly",
+      "intents": [
+        {
+          "name": "WhoAmIIntent",
+          "samples": [
+            "who am i",
+            "which account",
+            "whose mailbox"
+          ]
+        },
+        {
+          "name": "ComposeIntent",
+          "samples": [
+            "send a note",
+            "compose a note",
+            "write a note"
+          ]
+        },
+        {
+          "name": "UrgentComposeIntent",
+          "samples": [
+            "send an urgent note",
+            "urgent note"
+          ]
+        },
+        {
+          "name": "DictateIntent",
+          "slots": [
+            {
+              "name": "note",
+              "type": "AMAZON.SearchQuery"
+            }
+          ],
+          "samples": [
+            "note says {note}",
+            "message is {note}"
+          ]
+        },
+        {
+          "name": "DictateUrgentIntent",
+          "slots": [
+            {
+              "name": "note",
+              "type": "AMAZON.SearchQuery"
+            }
+          ],
+          "samples": [
+            "urgent note says {note}"
+          ]
+        },
+        {
+          "name": "DeliverIntent",
+          "samples": [
+            "deliver",
+            "deliver note"
+          ]
+        },
+        {
+          "name": "ReviewDraftIntent",
+          "samples": [
+            "review draft",
+            "read draft"
+          ]
+        },
+        {
+          "name": "ListenIntent",
+          "samples": [
+            "listen to letters",
+            "listen to messages",
+            "check queue"
+          ]
+        },
+        {
+          "name": "AgainIntent",
+          "samples": [
+            "again",
+            "play again",
+            "repeat"
+          ]
+        },
+        {
+          "name": "NextMessageIntent",
+          "samples": [
+            "next message",
+            "advance"
+          ]
+        },
+        {
+          "name": "MarkHeardIntent",
+          "samples": [
+            "mark heard",
+            "mark this heard"
+          ]
+        },
+        {
+          "name": "AMAZON.HelpIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.StopIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.CancelIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.FallbackIntent",
+          "samples": []
+        }
+      ],
+      "types": []
+    }
+  }
+}
