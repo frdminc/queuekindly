@@ -426,6 +426,9 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
     if (!isEchoPlayableAudioMime(msg.audioMime)) return null;
     const url = buildAudioUrl(msg);
     if (!url) return null;
+    if (msg.acknowledgedAt === null) {
+      domain.setCursorAndOffer(principal.id, msg.id);
+    }
     return buildAudioPlayDirective(msg, url, displayName, offsetMs);
   }
 
@@ -443,21 +446,17 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
       reply = directive
         ? { version: '1.0', response: { directives: [directive] } }
         : { version: '1.0', response: {} };
-    } else if (reqType === 'PlaybackController.NextCommandIssued') {
-      const next = domain.showCurrent(principal.id, { action: 'next', silent: false });
-      const directive =
-        next.status === 'ok' && next.message.kind === 'voice_memo'
-          ? resolvePlayableRecipientMemo(next.message.id, 0)
-          : null;
-      reply = directive
-        ? { version: '1.0', response: { directives: [directive] } }
-        : { version: '1.0', response: {} };
-    } else if (reqType === 'PlaybackController.PreviousCommandIssued') {
-      const cur = domain.showCurrent(principal.id, { action: 'again', silent: false });
-      const directive =
-        cur.status === 'ok' && cur.message.kind === 'voice_memo'
-          ? resolvePlayableRecipientMemo(cur.message.id, 0)
-          : null;
+    } else if (reqType === 'PlaybackController.NextCommandIssued' || reqType === 'PlaybackController.PreviousCommandIssued') {
+      // Check playability BEFORE moving the cursor so Mark heard never acks unplayed content.
+      const pending = domain.getInbox(principal.id);
+      const cur = domain.getCursor(principal.id);
+      const curIdx = pending.findIndex((m) => m.id === cur);
+      const candidateIdx =
+        reqType === 'PlaybackController.NextCommandIssued'
+          ? (curIdx < 0 ? 0 : curIdx + 1)
+          : (curIdx < 0 ? 0 : curIdx);
+      const candidate = pending[candidateIdx];
+      const directive = candidate ? resolvePlayableRecipientMemo(candidate.id, 0) : null;
       reply = directive
         ? { version: '1.0', response: { directives: [directive] } }
         : { version: '1.0', response: {} };

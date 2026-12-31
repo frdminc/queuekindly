@@ -138,6 +138,7 @@ export const APP_JS = `
   var statusEl = document.getElementById('status');
   var currentDraft = null;
   var recorder = null;
+  var recordPending = false;
   var recordChunks = [];
   var recordStartedAt = 0;
   var pendingAudioBlob = null;
@@ -447,8 +448,11 @@ export const APP_JS = `
   }
 
   recordBtn.addEventListener('click', function () {
-    if (!canRecord) return;
+    if (!canRecord || recordPending || (recorder && recorder.state !== 'inactive')) return;
+    recordPending = true;
+    recordBtn.disabled = true;
     navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      recordPending = false;
       recordChunks = [];
       pendingAudioBlob = null;
       pendingAudioDurationMs = 0;
@@ -468,6 +472,7 @@ export const APP_JS = `
         voicePreview.src = previewObjectUrl;
         voicePreview.classList.remove('hidden');
         voiceReviewBtn.disabled = false;
+        recordBtn.disabled = false;
         recordBtn.classList.remove('hidden');
         stopBtn.classList.add('hidden');
         setStatus('Voice clip captured. Tap Review voice memo before delivering.');
@@ -478,6 +483,8 @@ export const APP_JS = `
       voiceReviewBtn.disabled = true;
       setStatus('Recording voice memo...');
     }).catch(function () {
+      recordPending = false;
+      recordBtn.disabled = false;
       setStatus('Microphone unavailable. Attach an MP3/M4A file or type a note above.');
     });
   });
@@ -651,9 +658,12 @@ export function renderOAuthConsentPage(opts) {
 
 /**
  * Public Privacy Policy page (ASK Distribution / Validation prerequisite).
- * @param {{ displayName: string, sourceUrl: string }} opts
+ * Reconciled directly against runtime data flows in src/core/.
+ * @param {{ displayName: string, sourceUrl: string, operatorName?: string, privacyContact?: string }} opts
  */
 export function renderPrivacyPage(opts) {
+  const operatorName = opts.operatorName?.trim() || `the operator of this ${opts.displayName} instance`;
+  const privacyContact = opts.privacyContact?.trim() || 'Contact the household operator who invited you.';
   return pageShell({
     title: `Privacy Policy — ${opts.displayName}`,
     sourceUrl: opts.sourceUrl,
@@ -662,14 +672,16 @@ export function renderPrivacyPage(opts) {
         <h1>${escapeXml(opts.displayName)} — Privacy Policy</h1>
       </header>
       <section class="card">
-        <h2>Private, invite-only messaging</h2>
-        <p>${escapeXml(opts.displayName)} is an open-source, invite-only asynchronous household communication service. There is no public directory, public feed, advertising, or third-party tracking.</p>
-        <h2>What we store</h2>
-        <p>Account handle, display name, salted password hash, linked contacts, queued and acknowledged text notes, optional uploaded voice-memo audio files (up to 2 MB), optional captions/transcripts, and notification preferences (Focus Mode, urgent opt-in, touch-only confirmation).</p>
-        <h2>Passwords, tokens &amp; indicators</h2>
-        <p>Passwords are stored with salted <code>scrypt</code>. Session cookies and OAuth tokens are stored only as SHA-256 hashes. Optional lamp indicators receive desired state only (<code>off</code>, <code>yellow</code>, or <code>urgent</code>) — never message content, voice audio, or sender names.</p>
-        <h2>Retention, export &amp; deletion</h2>
-        <p>Unacknowledged messages are kept until you explicitly mark them heard. Acknowledged notes and associated audio blobs are pruned after the configured retention window (default 90 days). You can export your data anytime at <code>/api/export</code> or ask the household operator to revoke account linking and delete your account and audio files.</p>
+        <h2>Operator &amp; contact</h2>
+        <p>${escapeXml(opts.displayName)} is operated by <strong>${escapeXml(operatorName)}</strong>. Privacy, export, unlinking, and deletion requests: ${escapeXml(privacyContact)}</p>
+        <h2>Private, invite-only, no ads, not for children under 13</h2>
+        <p>${escapeXml(opts.displayName)} is an open-source, invite-only asynchronous household communication service. There is no public directory, public feed, advertising, or third-party tracking/analytics. This service is intended for invited adults and is not directed to children under 13.</p>
+        <h2>What data we store</h2>
+        <p>Account handle, display name, salted <code>scrypt</code> password hash, linked contacts, invite-code SHA-256 hashes and optional invite notes, Alexa account identifier (<code>alexa_user_id</code>), OAuth and web session token SHA-256 hashes, strictly necessary auth cookie (<code>qk_session</code>, 7-day TTL; OAuth authorization codes 5 min, access tokens 1 hour, refresh tokens 30 days), active single- and multi-recipient drafts, queued and acknowledged text notes (1–500 characters), optional voice-memo audio files (up to 2 MB: MP3, M4A/MP4, WebM, Ogg, or WAV), optional captions/transcripts, playback cursors and offered/acknowledged timestamps, user preferences (<code>focus_mode</code>, <code>urgent_opt_in</code>, <code>urgent_max_per_hour</code>, <code>require_touch_confirm</code>, default recipient), 24-hour idempotency receipts (which may briefly cache request responses for deduplication), and 1-hour urgent rate-limit counters.</p>
+        <h2>Voice-memo playback, infrastructure &amp; logs</h2>
+        <p>When Alexa <code>AudioPlayer</code> playback is enabled, Amazon Alexa fetches compatible MP3/M4A voice memos from short-lived (5-minute) HMAC-SHA256-signed HTTPS URLs (<code>/media/audio/:id</code>, <code>Cache-Control: no-store</code>). Hosting infrastructure (such as Cloudflare Workers, Durable Objects, and R2, or a self-hosted server) processes standard network request metadata to deliver the service. Optional indicator relays (such as Voice Monkey or an operator webhook) receive only desired lamp state and target name (<code>off</code>, <code>yellow</code>, or <code>urgent</code>) — never message content, voice audio, or sender names. Server access logs record only redacted fields (<code>method</code>, <code>path</code>, <code>status</code>, <code>ms</code>) — never query strings, cookies, tokens, or message bodies.</p>
+        <h2>Retention, encrypted backups, export &amp; deletion</h2>
+        <p>Unacknowledged messages remain queued until you explicitly mark them heard. Acknowledged notes and unreferenced audio blobs are pruned after the configured retention window (default 90 days; shared household-announce audio blobs remain until every recipient copy is pruned). Encrypted <code>AES-256-GCM</code> snapshot backups may retain deleted records until backup rotation expires. You can export your data anytime at <code>/api/export</code>, revoke Alexa Account Linking, or request full account and audio deletion through the operator contact above.</p>
         <h2>Not an emergency service</h2>
         <p>${escapeXml(opts.displayName)} is not a medical device or emergency service. Do not rely on it for urgent safety communications.</p>
         <p><a class="btn secondary" href="/login">Back to sign in</a></p>
@@ -680,9 +692,11 @@ export function renderPrivacyPage(opts) {
 
 /**
  * Public Terms of Use page (ASK Distribution / Validation prerequisite).
- * @param {{ displayName: string, sourceUrl: string }} opts
+ * @param {{ displayName: string, sourceUrl: string, operatorName?: string, privacyContact?: string }} opts
  */
 export function renderTermsPage(opts) {
+  const operatorName = opts.operatorName?.trim() || `the operator of this ${opts.displayName} instance`;
+  const privacyContact = opts.privacyContact?.trim() || 'Contact the household operator who invited you.';
   return pageShell({
     title: `Terms of Use — ${opts.displayName}`,
     sourceUrl: opts.sourceUrl,
@@ -691,8 +705,8 @@ export function renderTermsPage(opts) {
         <h1>${escapeXml(opts.displayName)} — Terms of Use</h1>
       </header>
       <section class="card">
-        <h2>Invite-only household use</h2>
-        <p>Access requires an explicit invitation and mutually linked contacts. Only send notes or voice memos to people who have agreed to receive them.</p>
+        <h2>Operator &amp; invite-only household use</h2>
+        <p>This instance is operated by <strong>${escapeXml(operatorName)}</strong>. Access requires an explicit invitation and mutually linked contacts. Only send notes or voice memos to people who have agreed to receive them. Support/contact: ${escapeXml(privacyContact)}</p>
         <h2>Not for emergencies</h2>
         <p>${escapeXml(opts.displayName)} delays delivery and minimizes interruptions by design. It is not an emergency, medical, or alarm service.</p>
         <h2>User content &amp; safety</h2>

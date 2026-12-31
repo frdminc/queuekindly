@@ -13,6 +13,8 @@ COOKIE_SECURE = "true"
 SOURCE_URL = "https://github.com/frdminc/queuekindly"
 # ASK_SKILL_IDS = "amzn1.ask.skill.REPLACE_AFTER_APPROVAL"
 # PUBLIC_ORIGIN = "https://REPLACE_AFTER_APPROVAL"
+# OPERATOR_NAME = "REPLACE_WITH_OPERATOR_OR_ORG"
+# PRIVACY_CONTACT = "REPLACE_WITH_CONTACT_EMAIL_OR_URL"
 
 [durable_objects]
 bindings = [

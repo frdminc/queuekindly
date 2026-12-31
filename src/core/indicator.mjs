@@ -139,6 +139,19 @@ export async function processIndicatorOutbox(store, adapters, opts = {}) {
   let nextAlarmMs = null;
 
   for (const job of claimed) {
+    // Supersede stale retried jobs whose desired_state no longer matches current indicator_state.
+    const stateRow = store.get(
+      `SELECT desired_state FROM indicator_state WHERE principal_id = ?`,
+      [job.principal_id],
+    );
+    if (stateRow && stateRow.desired_state !== job.desired_state) {
+      store.run(
+        `UPDATE indicator_outbox SET status = 'superseded', lease_until = 0, completed_at = ?, last_error = NULL WHERE id = ?`,
+        [nowMs, job.id],
+      );
+      continue;
+    }
+
     const targets = store.all(
       `SELECT * FROM indicator_targets WHERE principal_id = ? AND enabled = 1 ORDER BY target_name ASC`,
       [job.principal_id],
@@ -159,8 +172,29 @@ export async function processIndicatorOutbox(store, adapters, opts = {}) {
       continue;
     }
 
-    try {
-      for (const rawTarget of targets) {
+    const secrets = [...redactSecrets];
+    for (const t of targets) {
+      try {
+        const c = JSON.parse(t.config_json);
+        if (c.token) secrets.push(String(c.token));
+        if (c.authToken) secrets.push(String(c.authToken));
+      } catch {
+        // Ignore malformed config JSON.
+      }
+    }
+
+    /** @type {string[]} */
+    const targetErrors = [];
+    for (const rawTarget of targets) {
+      const prevDelivery = store.get(
+        `SELECT status FROM indicator_outbox_deliveries WHERE outbox_id = ? AND target_id = ?`,
+        [job.id, rawTarget.id],
+      );
+      if (prevDelivery && prevDelivery.status === 'delivered') {
+        continue;
+      }
+
+      try {
         const adapter = adapters[rawTarget.adapter];
         if (!adapter) {
           throw new Error(`No adapter configured for ${rawTarget.adapter}`);
@@ -177,8 +211,52 @@ export async function processIndicatorOutbox(store, adapters, opts = {}) {
           transitionId: job.id,
           nowMs,
         });
+        store.transaction(() => {
+          store.run(
+            `INSERT INTO indicator_outbox_deliveries (outbox_id, target_id, status, attempts, delivered_at, last_error)
+             VALUES (?, ?, 'delivered', 1, ?, NULL)
+             ON CONFLICT(outbox_id, target_id) DO UPDATE SET
+               status = 'delivered',
+               attempts = attempts + 1,
+               delivered_at = excluded.delivered_at,
+               last_error = NULL`,
+            [job.id, rawTarget.id, nowMs],
+          );
+          store.run(
+            `INSERT INTO indicator_target_state (target_id, delivered_state, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(target_id) DO UPDATE SET
+               delivered_state = excluded.delivered_state,
+               updated_at = excluded.updated_at`,
+            [rawTarget.id, job.desired_state, nowMs],
+          );
+        });
+      } catch (err) {
+        const message = safeErrorMessage(err, secrets);
+        targetErrors.push(`${rawTarget.target_name}: ${message}`);
+        store.transaction(() => {
+          store.run(
+            `INSERT INTO indicator_outbox_deliveries (outbox_id, target_id, status, attempts, delivered_at, last_error)
+             VALUES (?, ?, 'failed', 1, NULL, ?)
+             ON CONFLICT(outbox_id, target_id) DO UPDATE SET
+               status = 'failed',
+               attempts = attempts + 1,
+               last_error = excluded.last_error`,
+            [job.id, rawTarget.id, message],
+          );
+          store.run(
+            `INSERT INTO indicator_target_state (target_id, delivered_state, updated_at)
+             VALUES (?, 'unknown', ?)
+             ON CONFLICT(target_id) DO UPDATE SET
+               delivered_state = 'unknown',
+               updated_at = excluded.updated_at`,
+            [rawTarget.id, nowMs],
+          );
+        });
       }
+    }
 
+    if (targetErrors.length === 0) {
       store.transaction(() => {
         store.run(
           `UPDATE indicator_outbox SET status = 'delivered', lease_until = 0, completed_at = ?, last_error = NULL WHERE id = ?`,
@@ -190,34 +268,30 @@ export async function processIndicatorOutbox(store, adapters, opts = {}) {
         );
       });
       delivered++;
-    } catch (err) {
-      const secrets = [...redactSecrets];
-      for (const t of targets) {
-        try {
-          const c = JSON.parse(t.config_json);
-          if (c.token) secrets.push(String(c.token));
-          if (c.authToken) secrets.push(String(c.authToken));
-        } catch {
-          // Ignore malformed config JSON.
+    } else {
+      const summary = safeErrorMessage(targetErrors.join('; '), secrets);
+      store.transaction(() => {
+        store.run(
+          `UPDATE indicator_state SET delivered_state = 'unknown', updated_at = ? WHERE principal_id = ? AND desired_state = ?`,
+          [nowMs, job.principal_id, job.desired_state],
+        );
+        if (job.attempts >= Number(job.max_attempts)) {
+          store.run(
+            `UPDATE indicator_outbox SET status = 'failed', lease_until = 0, completed_at = ?, last_error = ? WHERE id = ?`,
+            [nowMs, summary, job.id],
+          );
+          failed++;
+        } else {
+          const backoff = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** (job.attempts - 1));
+          const nextAt = nowMs + backoff;
+          store.run(
+            `UPDATE indicator_outbox SET next_attempt_at = ?, lease_until = 0, last_error = ? WHERE id = ?`,
+            [nextAt, summary, job.id],
+          );
+          nextAlarmMs = nextAlarmMs === null ? nextAt : Math.min(nextAlarmMs, nextAt);
+          retried++;
         }
-      }
-      const message = safeErrorMessage(err, secrets);
-      if (job.attempts >= Number(job.max_attempts)) {
-        store.run(
-          `UPDATE indicator_outbox SET status = 'failed', lease_until = 0, completed_at = ?, last_error = ? WHERE id = ?`,
-          [nowMs, message, job.id],
-        );
-        failed++;
-      } else {
-        const backoff = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** (job.attempts - 1));
-        const nextAt = nowMs + backoff;
-        store.run(
-          `UPDATE indicator_outbox SET next_attempt_at = ?, lease_until = 0, last_error = ? WHERE id = ?`,
-          [nextAt, message, job.id],
-        );
-        nextAlarmMs = nextAlarmMs === null ? nextAt : Math.min(nextAlarmMs, nextAt);
-        retried++;
-      }
+      });
     }
   }
 

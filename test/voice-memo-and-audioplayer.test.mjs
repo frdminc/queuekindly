@@ -860,3 +860,200 @@ test('Multi-recipient queued household announce, shared-blob prune safety, APL P
   for (const k of p2.prunedAudioKeys) await srv.audioStore.delete(k);
   assert.equal(await srv.audioStore.get(sharedKey), null);
 });
+
+test('Reconciled /privacy & /terms pages, revokeAlexaAccess, and FK-safe deletePrincipal preserving shared blobs', async (t) => {
+  const dir = tempDir(t);
+  const srv = createNodeServer({
+    dbPath: path.join(dir, 'qk.sqlite'),
+    audioDir: path.join(dir, 'audio'),
+    operatorName: 'Example Household <Ops>',
+    privacyContact: 'privacy@example.invalid',
+    host: '127.0.0.1',
+    port: 0,
+    displayName: 'Queue Kindly',
+    cookieSecure: false,
+    logFn: () => {},
+  });
+
+  const alice = srv.domain.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const bob = srv.domain.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123' });
+  const carol = srv.domain.createPrincipal({ handle: 'carol', displayName: 'Carol', password: 'carol-password-123' });
+  srv.domain.addContact(alice.id, bob.id, 'Bob', { setDefault: true });
+  srv.domain.addContact(alice.id, carol.id, 'Carol', { setDefault: false });
+  srv.domain.addContact(bob.id, alice.id, 'Alice', { setDefault: true });
+  srv.domain.addContact(carol.id, alice.id, 'Alice', { setDefault: true });
+
+  const addr = await srv.listen();
+  t.after(async () => {
+    try { await srv.close(); } catch {}
+  });
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  // /privacy and /terms render escaped operator metadata and disclose exact runtime data flows.
+  const privHtml = await (await fetch(`${base}/privacy`)).text();
+  assert.match(privHtml, /Example Household &lt;Ops&gt;/);
+  assert.match(privHtml, /privacy@example\.invalid/);
+  for (const token of ['alexa_user_id', 'scrypt', 'qk_session', '24-hour', '5-minute', 'children under 13', 'AES-256-GCM', 'AGPL-3.0-or-later']) {
+    assert.ok(privHtml.includes(token), `Missing privacy disclosure: ${token}`);
+  }
+  const termsHtml = await (await fetch(`${base}/terms`)).text();
+  assert.match(termsHtml, /Example Household &lt;Ops&gt;/);
+  assert.match(termsHtml, /privacy@example\.invalid/);
+  assert.match(termsHtml, /AGPL-3\.0-or-later/);
+
+  // Bind Alexa link + OAuth tokens for Bob, then revokeAlexaAccess invalidates immediately.
+  const client = { clientId: 'alexa-test', redirectUri: 'https://layla.amazon.com/api/skill/link/TEST' };
+  const tokB = srv.domain.exchangeOAuthCode({ code: srv.domain.createOAuthCode({ principalId: bob.id, ...client }), ...client }).access_token;
+  srv.domain.bindAlexaUser('amzn1.ask.account.BOB', bob.id);
+  assert.ok(srv.domain.authenticateOAuthToken(tokB));
+  const rev = srv.domain.revokeAlexaAccess(bob.id);
+  assert.equal(rev.revokedLinks, 1);
+  assert.ok(rev.revokedTokens >= 1);
+  assert.equal(srv.domain.authenticateOAuthToken(tokB), null);
+
+  // Alice sends a shared voice memo to Bob & Carol AND a solo voice memo draft by Bob.
+  const aliceWeb = await loginAndCsrf(base, 'alice', 'alice-password-123');
+  const bobWeb = await loginAndCsrf(base, 'bob', 'bob-password-123');
+  const upShared = await (
+    await fetch(`${base}/api/drafts/voice-memo`, {
+      method: 'POST',
+      headers: { Cookie: aliceWeb.cookie, 'X-CSRF-Token': aliceWeb.csrf, 'Content-Type': 'application/octet-stream', 'X-QK-Recipient-Id': 'all' },
+      body: makeMp3Bytes(64),
+    })
+  ).json();
+  await fetch(`${base}/api/drafts/deliver`, {
+    method: 'POST',
+    headers: { Cookie: aliceWeb.cookie, 'X-CSRF-Token': aliceWeb.csrf, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ draftId: upShared.draft.id, revision: upShared.draft.revision, nonce: upShared.draft.nonce }),
+  });
+  const sharedKey = upShared.draft.audioKey;
+
+  const bobSolo = await (
+    await fetch(`${base}/api/drafts/voice-memo`, {
+      method: 'POST',
+      headers: { Cookie: bobWeb.cookie, 'X-CSRF-Token': bobWeb.csrf, 'Content-Type': 'application/octet-stream' },
+      body: makeM4aBytes(40),
+    })
+  ).json();
+  const soloKey = bobSolo.draft.audioKey;
+
+  // Delete Alice (who is Bob's & Carol's default_recipient_id AND sent shared memo to Bob & Carol).
+  // Wait: deleting Alice removes messages WHERE from_id = alice, so test Bob deletion first for shared blob preservation!
+  const delBob = srv.domain.deletePrincipal(bob.id);
+  assert.equal(delBob.deleted, true);
+  assert.deepEqual(delBob.orphanedAudioKeys, [soloKey]);
+  assert.equal(srv.domain.getPrincipal(bob.id), null);
+  assert.equal(srv.domain.getPrincipal(alice.id).defaultRecipientId, null);
+  assert.ok(await srv.audioStore.get(sharedKey));
+
+  // Verify soloKey is gone once caller deletes orphanedAudioKeys, and Carol still holds her shared copy.
+  for (const k of delBob.orphanedAudioKeys) await srv.audioStore.delete(k);
+  assert.equal(await srv.audioStore.get(soloKey), null);
+  assert.equal(srv.domain.getInbox(carol.id).length, 1);
+
+  // Deleting Alice clears Carol's default_recipient_id AND now orphans sharedKey cleanly with zero FK errors.
+  const delAlice = srv.domain.deletePrincipal(alice.id);
+  assert.equal(delAlice.deleted, true);
+  assert.deepEqual(delAlice.orphanedAudioKeys, [sharedKey]);
+  assert.equal(srv.domain.getPrincipal(carol.id).defaultRecipientId, null);
+  for (const k of delAlice.orphanedAudioKeys) await srv.audioStore.delete(k);
+  assert.equal(await srv.audioStore.get(sharedKey), null);
+});
+
+test('CodeRabbit #2 & #3: Resume aligns cursor before Mark heard, and PlaybackController.Next preserves cursor when next item is unplayable', async (t) => {
+  const dir = tempDir(t);
+  let nowMs = 1_700_000_000_000;
+  const pki = createTestAskPki({ nowMs });
+  const skillId = 'amzn1.ask.skill.cursor-test';
+  const srv = createNodeServer({
+    dbPath: path.join(dir, 'qk.sqlite'),
+    audioDir: path.join(dir, 'audio'),
+    audioSigningSecret: 'cursor-audio-hmac-secret-123456',
+    publicOrigin: 'https://staging.example.invalid',
+    host: '127.0.0.1',
+    port: 0,
+    displayName: 'Queue Kindly',
+    allowedSkillIds: [skillId],
+    cookieSecure: false,
+    askVerifierOpts: {
+      fetchCertChain: async () => pki.validChainPem,
+      rootCerts: [pki.rootPem],
+    },
+    now: () => nowMs,
+    logFn: () => {},
+  });
+
+  const alice = srv.domain.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const bob = srv.domain.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123' });
+  srv.domain.addContact(alice.id, bob.id, 'Bob', { setDefault: true });
+  const client = { clientId: 'alexa-test', redirectUri: 'https://layla.amazon.com/api/skill/link/TEST' };
+  const tokB = srv.domain.exchangeOAuthCode({ code: srv.domain.createOAuthCode({ principalId: bob.id, ...client }), ...client }).access_token;
+
+  const mp3Key = buildAudioKey(alice.id, 'memo-a', 'mp3');
+  await srv.audioStore.put(mp3Key, makeMp3Bytes(64), { contentType: 'audio/mpeg' });
+  srv.domain.saveDraft(alice.id, { kind: 'voice_memo', audioKey: mp3Key, audioMime: 'audio/mpeg', recipientId: bob.id, mode: 'web' });
+  const dA = srv.domain.getDraft(alice.id);
+  const memoA = srv.domain.deliverDraft(alice.id, { mode: 'web', draftId: dA.id, revision: dA.revision, nonce: dA.nonce }).messageId;
+  nowMs += 1000;
+
+  srv.domain.saveDraft(alice.id, { text: 'Plain text B', recipientId: bob.id, mode: 'web' });
+  const dB = srv.domain.getDraft(alice.id);
+  const noteB = srv.domain.deliverDraft(alice.id, { mode: 'web', draftId: dB.id, revision: dB.revision, nonce: dB.nonce }).messageId;
+
+  const addr = await srv.listen();
+  t.after(async () => {
+    try { await srv.close(); } catch {}
+  });
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  const makeAsk = (req, extra = {}) => ({
+    version: '1.0',
+    session: { sessionId: 'c-s', application: { applicationId: skillId }, user: { userId: 'u', accessToken: tokB } },
+    context: {
+      System: {
+        application: { applicationId: skillId },
+        user: { userId: 'u', accessToken: tokB },
+        device: { supportedInterfaces: { AudioPlayer: {} } },
+      },
+      ...(extra.audioPlayer ? { AudioPlayer: extra.audioPlayer } : {}),
+    },
+    request: { timestamp: new Date(nowMs).toISOString(), ...req },
+  });
+
+  // Start playing memo A, then press Next (note B is text -> unplayable!).
+  // Cursor MUST remain on memo A and note B MUST NOT be marked offered!
+  await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'IntentRequest', requestId: 'c-listen', intent: { name: 'ListenIntent', slots: {} } }));
+  assert.equal(srv.domain.getCursor(bob.id), memoA);
+
+  const pcNext = await (
+    await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'PlaybackController.NextCommandIssued', requestId: 'c-next' }))
+  ).json();
+  assert.deepEqual(pcNext, { version: '1.0', response: {} });
+  assert.equal(srv.domain.getCursor(bob.id), memoA);
+  assert.equal(srv.domain.getMessageForPrincipal(bob.id, noteB).offeredAt, null);
+
+  // Move cursor manually to note B, then Resume memo A -> cursor MUST align back to memo A!
+  // Subsequent MarkHeardIntent MUST acknowledge memo A, leaving note B unread!
+  srv.domain.setCursorAndOffer(bob.id, noteB);
+  const resA = await (
+    await signAskPost(
+      base,
+      pki,
+      skillId,
+      nowMs,
+      makeAsk(
+        { type: 'IntentRequest', requestId: 'c-resume', intent: { name: 'AMAZON.ResumeIntent', slots: {} } },
+        { audioPlayer: { token: `qk-msg:${memoA}`, offsetInMilliseconds: 1200 } },
+      ),
+    )
+  ).json();
+  assert.equal(resA.response.directives[0].type, 'AudioPlayer.Play');
+  assert.equal(srv.domain.getCursor(bob.id), memoA);
+
+  const mh = await (
+    await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'IntentRequest', requestId: 'c-mh', intent: { name: 'MarkHeardIntent', slots: {} } }))
+  ).json();
+  assert.match(mh.response.outputSpeech.ssml, /Marked heard\. 1 waiting\./);
+  assert.ok(srv.domain.getMessageForPrincipal(bob.id, memoA).acknowledgedAt !== null);
+  assert.equal(srv.domain.getMessageForPrincipal(bob.id, noteB).acknowledgedAt, null);
+});

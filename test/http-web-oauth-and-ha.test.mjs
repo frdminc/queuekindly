@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { openSqliteStore } from '../src/core/store-sqlite.mjs';
 import { createDomain } from '../src/core/domain.mjs';
-import { decryptSnapshot, encryptSnapshot, exportSnapshot, importSnapshot, pkceS256 } from '../src/core/crypto-utils.mjs';
+import { createMemoryAudioStore } from '../src/core/audio-store.mjs';
+import { decryptSnapshot, encryptSnapshot, exportBundle, exportSnapshot, importBundle, importSnapshot, pkceS256 } from '../src/core/crypto-utils.mjs';
 import { createWebhookAdapter, processIndicatorOutbox } from '../src/core/indicator.mjs';
 import { createNodeServer } from '../src/server/node-server.mjs';
 import workerDefault, { QueueKindlyVault } from '../src/cloudflare/worker.mjs';
@@ -473,4 +474,147 @@ test('Cloudflare Workers + Durable Object SQLite vault end-to-end (fetch, alarm 
   assert.equal(createDomain(restored).getInbox(b.id)[0].text, 'Edge HA note');
   restored.close();
   mockDo.backing.close();
+});
+
+test('CodeRabbit #1, #5, #6, #7: per-target indicator isolation, stale-retry suppression, partial-delivery compensation, and DO alarm rescheduling', async () => {
+  let nowMs = 1_700_000_000_000;
+  const mockDo = createMockDoCtx();
+  const calls = [];
+  let failB = true;
+  const adapters = {
+    mock: {
+      async send(job) {
+        calls.push({ target: job.target.targetName, state: job.state, transitionId: job.transitionId });
+        if (job.target.targetName === 'lamp-b' && failB) {
+          throw new Error('temporary lamp-b error');
+        }
+      },
+    },
+  };
+  const env = { SKILL_DISPLAY_NAME: 'Queue Kindly', __now: () => nowMs, __indicatorAdapters: adapters };
+  const vault = new QueueKindlyVault(mockDo.ctx, env);
+  const domain = createDomain(vault.store, { now: () => nowMs });
+  const a = domain.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const b = domain.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123' });
+  domain.addContact(a.id, b.id, 'Bob', { setDefault: true });
+  domain.upsertIndicatorTarget(b.id, { adapter: 'mock', targetName: 'lamp-a' });
+  domain.upsertIndicatorTarget(b.id, { adapter: 'mock', targetName: 'lamp-b' });
+  domain.upsertIndicatorTarget(b.id, { adapter: 'mock', targetName: 'lamp-c' });
+
+  // Deliver note -> yellow transition. lamp-b fails, lamp-a and lamp-c MUST still run!
+  domain.saveDraft(a.id, { text: 'First', mode: 'web' });
+  const d1 = domain.getDraft(a.id);
+  const sent = domain.deliverDraft(a.id, { mode: 'web', draftId: d1.id, revision: d1.revision, nonce: d1.nonce });
+  await vault.alarm();
+  assert.deepEqual(
+    calls.map((c) => c.target),
+    ['lamp-a', 'lamp-b', 'lamp-c'],
+  );
+  assert.equal(domain.getIndicatorState(b.id).deliveredState, 'unknown');
+  assert.ok(mockDo.getAlarmAt() !== null && mockDo.getAlarmAt() > nowMs);
+
+  // Retry succeeds ONLY for lamp-b (lamp-a and lamp-c are NOT duplicated).
+  calls.length = 0;
+  failB = false;
+  nowMs = mockDo.getAlarmAt();
+  await vault.alarm();
+  assert.deepEqual(calls.map((c) => c.target), ['lamp-b']);
+  assert.equal(domain.getIndicatorState(b.id).deliveredState, 'yellow');
+
+  // Partial failure followed by reconciling back to 'off' must enqueue a compensating transition.
+  calls.length = 0;
+  failB = true;
+  domain.setSettings(b.id, { focusMode: true }); // desired -> off
+  await vault.alarm();
+  assert.equal(domain.getIndicatorState(b.id).deliveredState, 'unknown');
+  // Manually simulate a stale earlier job pending with 'yellow' while desired is 'off' -> superseded without sending!
+  vault.store.run(
+    `INSERT INTO indicator_outbox (id, principal_id, desired_state, status, attempts, max_attempts, next_attempt_at, lease_until, created_at)
+     VALUES ('stale-yellow', ?, 'yellow', 'pending', 0, 8, ?, 0, ?)`,
+    [b.id, nowMs, nowMs],
+  );
+  // Also insert a future unclaimed pending row for 'off' -> alarm MUST schedule it!
+  const futureAt = nowMs + 60_000;
+  vault.store.run(
+    `INSERT INTO indicator_outbox (id, principal_id, desired_state, status, attempts, max_attempts, next_attempt_at, lease_until, created_at)
+     VALUES ('future-off', ?, 'off', 'pending', 0, 8, ?, 0, ?)`,
+    [b.id, futureAt, nowMs],
+  );
+  calls.length = 0;
+  await vault.alarm();
+  const staleRow = vault.store.get(`SELECT status FROM indicator_outbox WHERE id = 'stale-yellow'`);
+  assert.equal(staleRow.status, 'superseded');
+  assert.equal(calls.some((c) => c.state === 'yellow'), false);
+  assert.ok(mockDo.getAlarmAt() !== null && mockDo.getAlarmAt() <= futureAt);
+
+  // Confirm acking all while target state was unknown enqueues compensating 'off' job.
+  domain.setSettings(b.id, { focusMode: false });
+  const rec = domain.acknowledgeMessageById(b.id, sent.messageId);
+  assert.equal(rec.indicator.enqueued, true);
+  mockDo.backing.close();
+});
+
+test('CodeRabbit #8: streaming body limit returns 413 without Content-Length', async () => {
+  const store = openSqliteStore(':memory:');
+  const mockDo = createMockDoCtx();
+  const env = { SKILL_DISPLAY_NAME: 'Queue Kindly' };
+  const vault = new QueueKindlyVault(mockDo.ctx, env);
+  env.VAULT = { idFromName: () => 'p', get: () => vault };
+  let chunksProduced = 0;
+  const bigStream = new ReadableStream({
+    pull(controller) {
+      chunksProduced++;
+      controller.enqueue(new Uint8Array(32 * 1024));
+      if (chunksProduced >= 10) controller.close();
+    },
+  });
+  const req = new Request('https://example.invalid/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: bigStream,
+    duplex: 'half',
+  });
+  const res = await workerDefault.fetch(req, env);
+  assert.equal(res.status, 413);
+  assert.ok(chunksProduced < 10);
+  store.close();
+  mockDo.backing.close();
+});
+
+test('CodeRabbit #11: exportBundle/importBundle restores voice-memo audio bytes and fails if a blob is missing', async () => {
+  const s1 = openSqliteStore(':memory:');
+  const a1 = createMemoryAudioStore();
+  const d1 = createDomain(s1);
+  const alice = d1.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const bob = d1.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123' });
+  d1.addContact(alice.id, bob.id, 'Bob', { setDefault: true });
+
+  const mp3 = new Uint8Array(48);
+  mp3.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], 0);
+  mp3[20] = 0xab;
+  const key = `audio/${alice.id}/memo-bundle.mp3`;
+  await a1.put(key, mp3, { contentType: 'audio/mpeg' });
+  d1.saveDraft(alice.id, { kind: 'voice_memo', audioKey: key, audioMime: 'audio/mpeg', mode: 'web' });
+  const dr = d1.getDraft(alice.id);
+  d1.deliverDraft(alice.id, { mode: 'web', draftId: dr.id, revision: dr.revision, nonce: dr.nonce });
+
+  const encrypted = encryptSnapshot(await exportBundle(s1, a1), 'bundle-passphrase-1234');
+  const s2 = openSqliteStore(':memory:');
+  const a2 = createMemoryAudioStore();
+  const res = await importBundle(s2, a2, decryptSnapshot(encrypted, 'bundle-passphrase-1234'), { replace: true });
+  assert.equal(res.restoredAudioCount, 1);
+  assert.deepEqual(res.verifiedAudioKeys, [key]);
+  const restoredBlob = await a2.get(key);
+  assert.equal(restoredBlob.bytes[20], 0xab);
+
+  // Missing blob fails closed on restore verification.
+  const brokenSnap = decryptSnapshot(encrypted, 'bundle-passphrase-1234');
+  delete brokenSnap.audioBlobs[key];
+  const s3 = openSqliteStore(':memory:');
+  const a3 = createMemoryAudioStore();
+  await assert.rejects(() => importBundle(s3, a3, brokenSnap, { replace: true }), /missing audio blob/);
+
+  s1.close();
+  s2.close();
+  s3.close();
 });

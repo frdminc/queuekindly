@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { openSqliteStore } from '../core/store-sqlite.mjs';
 import { createFsAudioStore, MAX_AUDIO_BYTES } from '../core/audio-store.mjs';
 import { createAppHandler, MAX_BODY_BYTES } from '../core/router.mjs';
+import { safeErrorMessage } from '../core/crypto-utils.mjs';
 import { createMockAdapter, createVoiceMonkeyAdapter, createWebhookAdapter, processIndicatorOutbox } from '../core/indicator.mjs';
 
 /**
@@ -16,6 +17,8 @@ import { createMockAdapter, createVoiceMonkeyAdapter, createWebhookAdapter, proc
  *   audioStore?: import('../core/audio-store.mjs').AudioStore | null,
  *   audioSigningSecret?: string,
  *   publicOrigin?: string,
+ *   operatorName?: string,
+ *   privacyContact?: string,
  *   host?: string,
  *   port?: number,
  *   displayName?: string,
@@ -55,6 +58,8 @@ export function createNodeServer(opts) {
     pumpRunning = true;
     try {
       await processIndicatorOutbox(store, adapters, { nowMs: now(), redactSecrets });
+    } catch (err) {
+      logFn({ event: 'background_error', job: 'outbox', error: safeErrorMessage(err, redactSecrets) });
     } finally {
       pumpRunning = false;
     }
@@ -68,6 +73,8 @@ export function createNodeServer(opts) {
       allowedSkillIds: opts.allowedSkillIds ?? [],
       oauthClients: opts.oauthClients ?? [],
       cookieSecure: opts.cookieSecure !== false,
+      operatorName: opts.operatorName ?? '',
+      privacyContact: opts.privacyContact ?? '',
       audioSigningSecret: opts.audioSigningSecret ?? '',
       publicOrigin: opts.publicOrigin ?? '',
     },
@@ -153,11 +160,15 @@ export function createNodeServer(opts) {
   outboxTimer.unref();
 
   const pruneTimer = setInterval(async () => {
-    const pruned = app.domain.pruneExpired();
-    if (audioStore && pruned.prunedAudioKeys.length > 0) {
-      for (const key of pruned.prunedAudioKeys) {
-        await audioStore.delete(key);
+    try {
+      const pruned = app.domain.pruneExpired();
+      if (audioStore && pruned.prunedAudioKeys.length > 0) {
+        for (const key of pruned.prunedAudioKeys) {
+          await audioStore.delete(key);
+        }
       }
+    } catch (err) {
+      logFn({ event: 'background_error', job: 'prune', error: safeErrorMessage(err, redactSecrets) });
     }
   }, 60 * 60 * 1000);
   pruneTimer.unref();
@@ -202,6 +213,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     audioDir: process.env.AUDIO_DIR || undefined,
     audioSigningSecret: process.env.AUDIO_SIGNING_SECRET || '',
     publicOrigin: process.env.PUBLIC_ORIGIN || '',
+    operatorName: process.env.OPERATOR_NAME || '',
+    privacyContact: process.env.PRIVACY_CONTACT || '',
     host,
     port,
     displayName: process.env.SKILL_DISPLAY_NAME || 'Queue Kindly',

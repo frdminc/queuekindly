@@ -116,11 +116,39 @@ async function readBoundedBytes(request, maxBytes = MAX_BODY_BYTES) {
   if (lenHeader && Number(lenHeader) > maxBytes) {
     throw new DomainError('payload_too_large', 'Request body too large.', 413);
   }
-  const buf = new Uint8Array(await request.arrayBuffer());
-  if (buf.byteLength > maxBytes) {
-    throw new DomainError('payload_too_large', 'Request body too large.', 413);
+  if (!request.body || typeof request.body.getReader !== 'function') {
+    const buf = new Uint8Array(await request.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new DomainError('payload_too_large', 'Request body too large.', 413);
+    }
+    return buf;
   }
-  return buf;
+  const reader = request.body.getReader();
+  /** @type {Uint8Array[]} */
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new DomainError('payload_too_large', 'Request body too large.', 413);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 /**
@@ -240,6 +268,8 @@ function decodeHeaderText(raw) {
  *     oauthClients?: ReadonlyArray<{ clientId: string, clientSecret: string, redirectUris: readonly string[] }>,
  *     cookieSecure?: boolean,
  *     sourceUrl?: string,
+ *     operatorName?: string,
+ *     privacyContact?: string,
  *     audioSigningSecret?: string,
  *     publicOrigin?: string,
  *   },
@@ -263,6 +293,8 @@ export function createAppHandler(opts) {
   const oauthClients = new Map((cfg.oauthClients ?? []).map((c) => [c.clientId, c]));
   const cookieSecure = cfg.cookieSecure !== false;
   const sourceUrl = cfg.sourceUrl || DEFAULT_SOURCE_URL;
+  const operatorName = typeof cfg.operatorName === 'string' ? cfg.operatorName : '';
+  const privacyContact = typeof cfg.privacyContact === 'string' ? cfg.privacyContact : '';
   const audioSigningSecret = typeof cfg.audioSigningSecret === 'string' ? cfg.audioSigningSecret : '';
   const publicOrigin = typeof cfg.publicOrigin === 'string' ? cfg.publicOrigin.trim().replace(/\/+$/, '') : '';
   const certCache = opts.askVerifierOpts?.certCache ?? createCertCache();
@@ -429,10 +461,10 @@ export function createAppHandler(opts) {
 
       // Public privacy & terms pages (ASK Distribution / Validation prerequisites)
       if (method === 'GET' && pathname === '/privacy') {
-        return htmlRes(200, renderPrivacyPage({ displayName, sourceUrl }));
+        return htmlRes(200, renderPrivacyPage({ displayName, sourceUrl, operatorName, privacyContact }));
       }
       if (method === 'GET' && pathname === '/terms') {
-        return htmlRes(200, renderTermsPage({ displayName, sourceUrl }));
+        return htmlRes(200, renderTermsPage({ displayName, sourceUrl, operatorName, privacyContact }));
       }
 
       // Short-lived HMAC-signed HTTPS:443 voice-memo streaming endpoint for Echo AudioPlayer

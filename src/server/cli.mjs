@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { openSqliteStore } from '../core/store-sqlite.mjs';
 import { createFsAudioStore } from '../core/audio-store.mjs';
 import { createDomain } from '../core/domain.mjs';
-import { decryptSnapshot, encryptSnapshot, exportSnapshot, importSnapshot } from '../core/crypto-utils.mjs';
+import { decryptSnapshot, encryptSnapshot, exportBundle, importBundle } from '../core/crypto-utils.mjs';
 
 function readStdinTrimmed() {
   return fs.readFileSync(0, 'utf8').trim();
@@ -22,9 +22,11 @@ function usage() {
       '  create-invite <dbPath> <creatorHandle> [maxUses]',
       '  backup <dbPath> <destSqlitePath>',
       '  restore <backupSqlitePath> <destDbPath>',
-      '  export-encrypted <dbPath> <destEncJson>',
-      '  import-encrypted <srcEncJson> <destDbPath>',
+      '  export-encrypted <dbPath> <destEncJson> [audioDir]',
+      '  import-encrypted <srcEncJson> <destDbPath> [audioDir]',
       '  prune <dbPath> [audioDir]',
+      '  revoke-alexa <dbPath> <handle>',
+      '  delete-user <dbPath> <handle> [audioDir]',
     ].join('\n'),
   );
 }
@@ -112,30 +114,32 @@ switch (cmd) {
     break;
   }
   case 'export-encrypted': {
-    const [dbPath, destEnc] = args;
+    const [dbPath, destEnc, audioDir] = args;
     if (!dbPath || !destEnc) usage();
     const passphrase = process.env.QK_BACKUP_PASSPHRASE ?? readStdinTrimmed();
     const store = openSqliteStore(dbPath);
     try {
-      const snap = exportSnapshot(store);
+      const audioStore = audioDir ? createFsAudioStore(audioDir) : null;
+      const snap = await exportBundle(store, audioStore);
       const envelope = encryptSnapshot(snap, passphrase);
       fs.writeFileSync(destEnc, JSON.stringify(envelope) + '\n', { mode: 0o600 });
-      console.log(JSON.stringify({ ok: true, action: 'export-encrypted', destEnc }));
+      console.log(JSON.stringify({ ok: true, action: 'export-encrypted', destEnc, audioCount: Object.keys(snap.audioBlobs).length }));
     } finally {
       store.close();
     }
     break;
   }
   case 'import-encrypted': {
-    const [srcEnc, destDb] = args;
+    const [srcEnc, destDb, audioDir] = args;
     if (!srcEnc || !destDb) usage();
     const passphrase = process.env.QK_BACKUP_PASSPHRASE ?? readStdinTrimmed();
     const envelope = JSON.parse(fs.readFileSync(srcEnc, 'utf8'));
     const snap = decryptSnapshot(envelope, passphrase);
     const store = openSqliteStore(destDb);
     try {
-      importSnapshot(store, snap, { replace: true });
-      console.log(JSON.stringify({ ok: true, action: 'import-encrypted', destDb }));
+      const audioStore = audioDir ? createFsAudioStore(audioDir) : null;
+      const result = await importBundle(store, audioStore, snap, { replace: true });
+      console.log(JSON.stringify({ ok: true, action: 'import-encrypted', destDb, ...result }));
     } finally {
       store.close();
     }
@@ -155,6 +159,41 @@ switch (cmd) {
         }
       }
       console.log(JSON.stringify({ ok: true, pruned }));
+    } finally {
+      store.close();
+    }
+    break;
+  }
+  case 'revoke-alexa': {
+    const [dbPath, handle] = args;
+    if (!dbPath || !handle) usage();
+    const store = openSqliteStore(dbPath);
+    try {
+      const domain = createDomain(store);
+      const user = domain.getPrincipalByHandle(handle);
+      if (!user) throw new Error('Handle not found');
+      console.log(JSON.stringify({ ok: true, handle: user.handle, ...domain.revokeAlexaAccess(user.id) }));
+    } finally {
+      store.close();
+    }
+    break;
+  }
+  case 'delete-user': {
+    const [dbPath, handle, audioDir] = args;
+    if (!dbPath || !handle) usage();
+    const store = openSqliteStore(dbPath);
+    try {
+      const domain = createDomain(store);
+      const user = domain.getPrincipalByHandle(handle);
+      if (!user) throw new Error('Handle not found');
+      const result = domain.deletePrincipal(user.id);
+      if (audioDir && result.orphanedAudioKeys.length > 0) {
+        const audioStore = createFsAudioStore(audioDir);
+        for (const key of result.orphanedAudioKeys) {
+          await audioStore.delete(key);
+        }
+      }
+      console.log(JSON.stringify({ ok: true, handle: user.handle, ...result }));
     } finally {
       store.close();
     }

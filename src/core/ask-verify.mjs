@@ -4,6 +4,7 @@
 // Reference: https://developer.amazon.com/en-US/docs/alexa/custom-skills/host-a-custom-skill-as-a-web-service.html
 import { X509Certificate, createVerify } from 'node:crypto';
 import { rootCertificates } from 'node:tls';
+import { DEFAULT_ASK_ROOT_CERTS } from './ask-roots.mjs';
 
 export const ASK_TIMESTAMP_TOLERANCE_MS = 150_000;
 const EXPECTED_SAN_HOST = 'echo-api.amazon.com';
@@ -135,7 +136,11 @@ function loadTrustedRoots(pems) {
 export function verifyCertChain(pemText, opts = {}) {
   const nowMs = opts.nowMs ?? Date.now();
   const certs = parsePemCerts(pemText);
-  const roots = loadTrustedRoots(opts.rootCerts ?? rootCertificates);
+  const defaultRoots = rootCertificates.length > 0 ? rootCertificates : DEFAULT_ASK_ROOT_CERTS;
+  const roots = loadTrustedRoots(opts.rootCerts ?? defaultRoots);
+  if (roots.length === 0) {
+    throw new AskVerificationError('untrusted_root', 'No trusted root CAs configured for ASK verification.');
+  }
   const rootFingerprints = new Set(roots.map((r) => r.fingerprint256));
 
   for (const cert of certs) {

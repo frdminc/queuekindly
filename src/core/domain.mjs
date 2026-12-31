@@ -226,7 +226,14 @@ export function createDomain(store, opts = {}) {
     );
 
     const deliveredState = current ? current.delivered_state : 'off';
-    if (!inFlight && deliveredState === desired) {
+    const mismatchedTarget = store.get(
+      `SELECT 1 AS ok FROM indicator_targets t
+       LEFT JOIN indicator_target_state s ON s.target_id = t.id
+       WHERE t.principal_id = ? AND t.enabled = 1 AND COALESCE(s.delivered_state, 'unknown') != ?
+       LIMIT 1`,
+      [principalId, desired],
+    );
+    if (!inFlight && deliveredState === desired && !mismatchedTarget) {
       return { changed: true, desired, enqueued: false };
     }
 
@@ -1415,11 +1422,108 @@ export function createDomain(store, opts = {}) {
         ).changes;
         // Shared household-announce blobs must remain intact while ANY copy is still referenced.
         const prunedAudioKeys = candidateAudioKeys.filter((k) => !this.isAudioKeyReferenced(k));
+        store.run(
+          `DELETE FROM indicator_outbox_deliveries
+           WHERE outbox_id IN (
+             SELECT id FROM indicator_outbox
+             WHERE status IN ('delivered', 'superseded', 'failed') AND completed_at IS NOT NULL AND completed_at < ?
+           )`,
+          [ts - 7 * 86_400_000],
+        );
         const outbox = store.run(
           `DELETE FROM indicator_outbox WHERE status IN ('delivered', 'superseded', 'failed') AND completed_at IS NOT NULL AND completed_at < ?`,
           [ts - 7 * 86_400_000],
         ).changes;
         return { receipts, oauthCodes, oauthTokens, sessions, urgentEvents, ackMessages, outbox, prunedAudioKeys };
+      });
+    },
+
+    /**
+     * Revoke all OAuth tokens/codes and remove stored Alexa account links for a principal.
+     * @param {string} principalId
+     */
+    revokeAlexaAccess(principalId) {
+      const ts = now();
+      return store.transaction(() => {
+        const revokedTokens = store.run(
+          `UPDATE oauth_tokens SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL`,
+          [ts, principalId],
+        ).changes;
+        store.run(
+          `UPDATE oauth_codes SET consumed_at = ? WHERE principal_id = ? AND consumed_at IS NULL`,
+          [ts, principalId],
+        );
+        const revokedLinks = store.run(
+          `DELETE FROM alexa_links WHERE principal_id = ?`,
+          [principalId],
+        ).changes;
+        return { revokedTokens, revokedLinks };
+      });
+    },
+
+    /**
+     * Permanently delete a principal and their personal records with full FK safety.
+     * Preserves any shared household-announce audio blob still referenced by another user.
+     * @param {string} principalId
+     */
+    deletePrincipal(principalId) {
+      const ts = now();
+      return store.transaction(() => {
+        if (!getPrincipalRow(principalId)) {
+          return { deleted: false, orphanedAudioKeys: [] };
+        }
+        const msgAudioRows = store.all(
+          `SELECT DISTINCT audio_key FROM messages WHERE (from_id = ? OR to_id = ?) AND audio_key IS NOT NULL`,
+          [principalId, principalId],
+        );
+        const draftAudioRows = store.all(
+          `SELECT DISTINCT audio_key FROM drafts WHERE principal_id = ? AND audio_key IS NOT NULL`,
+          [principalId],
+        );
+        const candidateAudioKeys = [
+          ...new Set(
+            [...msgAudioRows, ...draftAudioRows]
+              .map((r) => r.audio_key)
+              .filter((k) => typeof k === 'string' && k.length > 0),
+          ),
+        ];
+
+        store.run(
+          `UPDATE principals SET default_recipient_id = NULL, updated_at = ? WHERE default_recipient_id = ?`,
+          [ts, principalId],
+        );
+        store.run(
+          `DELETE FROM cursors WHERE principal_id = ? OR message_id IN (SELECT id FROM messages WHERE from_id = ? OR to_id = ?)`,
+          [principalId, principalId, principalId],
+        );
+        store.run(`DELETE FROM draft_recipients WHERE principal_id = ? OR recipient_id = ?`, [principalId, principalId]);
+        store.run(`DELETE FROM drafts WHERE principal_id = ? OR recipient_id = ?`, [principalId, principalId]);
+        store.run(`DELETE FROM contacts WHERE owner_id = ? OR contact_id = ?`, [principalId, principalId]);
+        store.run(`DELETE FROM invites WHERE created_by = ?`, [principalId]);
+        store.run(`DELETE FROM alexa_links WHERE principal_id = ?`, [principalId]);
+        store.run(`DELETE FROM oauth_codes WHERE principal_id = ?`, [principalId]);
+        store.run(`DELETE FROM oauth_tokens WHERE principal_id = ?`, [principalId]);
+        store.run(`DELETE FROM web_sessions WHERE principal_id = ?`, [principalId]);
+        store.run(`DELETE FROM receipts WHERE principal_id = ?`, [principalId]);
+        store.run(
+          `DELETE FROM indicator_outbox_deliveries
+           WHERE outbox_id IN (SELECT id FROM indicator_outbox WHERE principal_id = ?)
+              OR target_id IN (SELECT id FROM indicator_targets WHERE principal_id = ?)`,
+          [principalId, principalId],
+        );
+        store.run(
+          `DELETE FROM indicator_target_state WHERE target_id IN (SELECT id FROM indicator_targets WHERE principal_id = ?)`,
+          [principalId],
+        );
+        store.run(`DELETE FROM indicator_targets WHERE principal_id = ?`, [principalId]);
+        store.run(`DELETE FROM indicator_state WHERE principal_id = ?`, [principalId]);
+        store.run(`DELETE FROM indicator_outbox WHERE principal_id = ?`, [principalId]);
+        store.run(`DELETE FROM urgent_events WHERE sender_id = ? OR recipient_id = ?`, [principalId, principalId]);
+        store.run(`DELETE FROM messages WHERE from_id = ? OR to_id = ?`, [principalId, principalId]);
+        store.run(`DELETE FROM principals WHERE id = ?`, [principalId]);
+
+        const orphanedAudioKeys = candidateAudioKeys.filter((k) => !this.isAudioKeyReferenced(k));
+        return { deleted: true, orphanedAudioKeys };
       });
     },
 

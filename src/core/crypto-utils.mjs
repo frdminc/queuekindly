@@ -171,6 +171,77 @@ export function importSnapshot(store, snapshot, opts = {}) {
 }
 
 /**
+ * Export SQLite tables AND all referenced voice-memo audio blobs into a portable bundle.
+ * @param {import('./store-sqlite.mjs').SqlStore} store
+ * @param {import('./audio-store.mjs').AudioStore | null} audioStore
+ * @param {number} [nowMs=Date.now()]
+ */
+export async function exportBundle(store, audioStore, nowMs = Date.now()) {
+  const snapshot = exportSnapshot(store, nowMs);
+  /** @type {Record<string, { contentType: string, dataBase64: string }>} */
+  const audioBlobs = {};
+  if (audioStore) {
+    const keys = new Set();
+    for (const row of snapshot.tables.messages ?? []) {
+      if (typeof row?.audio_key === 'string' && row.audio_key) keys.add(row.audio_key);
+    }
+    for (const row of snapshot.tables.drafts ?? []) {
+      if (typeof row?.audio_key === 'string' && row.audio_key) keys.add(row.audio_key);
+    }
+    for (const key of keys) {
+      const found = await audioStore.get(key);
+      if (found) {
+        audioBlobs[key] = {
+          contentType: found.contentType,
+          dataBase64: Buffer.from(found.bytes).toString('base64'),
+        };
+      }
+    }
+  }
+  return { ...snapshot, audioBlobs };
+}
+
+/**
+ * Import a portable snapshot bundle (SQLite rows + optional audioBlobs) and verify referenced audio keys.
+ * @param {import('./store-sqlite.mjs').SqlStore} store
+ * @param {import('./audio-store.mjs').AudioStore | null} audioStore
+ * @param {any} snapshot
+ * @param {{ replace?: boolean, verifyAudio?: boolean }} [opts]
+ */
+export async function importBundle(store, audioStore, snapshot, opts = {}) {
+  importSnapshot(store, snapshot, opts);
+  let restoredAudioCount = 0;
+  /** @type {string[]} */
+  const verifiedAudioKeys = [];
+  if (audioStore && snapshot?.audioBlobs && typeof snapshot.audioBlobs === 'object') {
+    for (const [key, entry] of Object.entries(snapshot.audioBlobs)) {
+      if (!entry || typeof entry !== 'object' || typeof entry.dataBase64 !== 'string') continue;
+      const bytes = new Uint8Array(Buffer.from(entry.dataBase64, 'base64'));
+      const contentType = typeof entry.contentType === 'string' ? entry.contentType : 'application/octet-stream';
+      await audioStore.put(key, bytes, { contentType });
+      restoredAudioCount++;
+    }
+  }
+  if (audioStore && opts.verifyAudio !== false) {
+    const needed = new Set();
+    for (const row of snapshot?.tables?.messages ?? []) {
+      if (typeof row?.audio_key === 'string' && row.audio_key) needed.add(row.audio_key);
+    }
+    for (const row of snapshot?.tables?.drafts ?? []) {
+      if (typeof row?.audio_key === 'string' && row.audio_key) needed.add(row.audio_key);
+    }
+    for (const key of needed) {
+      const check = await audioStore.get(key);
+      if (!check) {
+        throw new Error(`Restore verification failed: missing audio blob ${key}`);
+      }
+      verifiedAudioKeys.push(key);
+    }
+  }
+  return { restoredAudioCount, verifiedAudioKeys };
+}
+
+/**
  * Encrypt a JSON-serializable snapshot using AES-256-GCM + scrypt key derivation.
  * @param {any} snapshot
  * @param {string} passphrase

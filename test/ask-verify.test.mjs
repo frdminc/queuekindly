@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { X509Certificate } from 'node:crypto';
+import { DEFAULT_ASK_ROOT_CERTS, parseRootCertsPem } from '../src/core/ask-roots.mjs';
 import {
   AskVerificationError,
   createCertCache,
@@ -81,6 +83,17 @@ test('verifyCertChain validates full X.509 chain, SAN, validity dates, CA flag, 
     () => verifyCertChain(pki.rogueChainPem, { nowMs, rootCerts: [pki.rootPem] }),
     /trusted root/,
   );
+});
+
+test('Bundled DEFAULT_ASK_ROOT_CERTS provides valid CA anchors for Workers runtimes', () => {
+  assert.ok(DEFAULT_ASK_ROOT_CERTS.length >= 4);
+  for (const pem of DEFAULT_ASK_ROOT_CERTS) {
+    const cert = new X509Certificate(pem);
+    assert.equal(cert.ca, true);
+  }
+  const parsed = parseRootCertsPem(DEFAULT_ASK_ROOT_CERTS.slice(0, 2).join('\n'));
+  assert.equal(parsed.length, 2);
+  assert.deepEqual(parseRootCertsPem('not a cert'), []);
 });
 
 test('verifyAskRequest accepts valid signed requests and rejects tamper, stale timestamp, wrong skill, empty allowlist', async () => {

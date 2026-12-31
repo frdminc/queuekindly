@@ -19,7 +19,9 @@ export const TABLE_ORDER = Object.freeze([
   'receipts',
   'indicator_targets',
   'indicator_state',
+  'indicator_target_state',
   'indicator_outbox',
+  'indicator_outbox_deliveries',
   'urgent_events',
   'schema_meta',
 ]);
@@ -159,6 +161,11 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     delivered_state TEXT NOT NULL DEFAULT 'unknown',
     updated_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS indicator_target_state (
+    target_id TEXT PRIMARY KEY REFERENCES indicator_targets(id),
+    delivered_state TEXT NOT NULL DEFAULT 'unknown',
+    updated_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS indicator_outbox (
     id TEXT PRIMARY KEY,
     principal_id TEXT NOT NULL REFERENCES principals(id),
@@ -171,6 +178,15 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     last_error TEXT,
     created_at INTEGER NOT NULL,
     completed_at INTEGER
+  )`,
+  `CREATE TABLE IF NOT EXISTS indicator_outbox_deliveries (
+    outbox_id TEXT NOT NULL REFERENCES indicator_outbox(id),
+    target_id TEXT NOT NULL REFERENCES indicator_targets(id),
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    delivered_at INTEGER,
+    last_error TEXT,
+    PRIMARY KEY (outbox_id, target_id)
   )`,
   `CREATE TABLE IF NOT EXISTS urgent_events (
     id TEXT PRIMARY KEY,

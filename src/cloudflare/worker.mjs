@@ -4,8 +4,9 @@
 // Scheduled handler writes AES-256-GCM encrypted portable snapshots to R2 (BACKUP_BUCKET).
 import { createDoStore } from '../core/store-do.mjs';
 import { createR2AudioStore } from '../core/audio-store.mjs';
+import { DEFAULT_ASK_ROOT_CERTS, parseRootCertsPem } from '../core/ask-roots.mjs';
 import { createAppHandler } from '../core/router.mjs';
-import { encryptSnapshot, exportSnapshot } from '../core/crypto-utils.mjs';
+import { encryptSnapshot, exportBundle } from '../core/crypto-utils.mjs';
 import {
   createMockAdapter,
   createVoiceMonkeyAdapter,
@@ -34,6 +35,8 @@ function parseEnvConfig(env) {
     oauthClients,
     cookieSecure: env.COOKIE_SECURE !== 'false',
     sourceUrl: env.SOURCE_URL || 'https://github.com/frdminc/queuekindly',
+    operatorName: env.OPERATOR_NAME || '',
+    privacyContact: env.PRIVACY_CONTACT || '',
     audioSigningSecret: env.AUDIO_SIGNING_SECRET || '',
     publicOrigin: env.PUBLIC_ORIGIN || '',
   };
@@ -67,7 +70,9 @@ export class QueueKindlyVault {
       store: this.store,
       audioStore: this.audioStore,
       config: parseEnvConfig(env),
-      askVerifierOpts: env.__askVerifierOpts,
+      askVerifierOpts: env.__askVerifierOpts ?? {
+        rootCerts: env.ASK_ROOT_CERTS_PEM ? parseRootCertsPem(String(env.ASK_ROOT_CERTS_PEM)) : DEFAULT_ASK_ROOT_CERTS,
+      },
       now: this.now,
       onOutboxEnqueued: async () => {
         await this.ctx.storage.setAlarm(this.now() + 250);
@@ -93,7 +98,7 @@ export class QueueKindlyVault {
           await this.env.AUDIO_BUCKET.delete(audioKey);
         }
       }
-      const snapshot = exportSnapshot(this.store, ts);
+      const snapshot = await exportBundle(this.store, this.audioStore, ts);
       const envelope = encryptSnapshot(snapshot, String(this.env.BACKUP_PASSPHRASE));
       const key = `backups/queuekindly-${new Date(ts).toISOString().replace(/[:.]/g, '-')}.enc.json`;
       await this.env.BACKUP_BUCKET.put(key, JSON.stringify(envelope), {
@@ -106,12 +111,16 @@ export class QueueKindlyVault {
 
   async alarm() {
     const redactSecrets = [this.env.VOICEMONKEY_TOKEN || '', this.env.INDICATOR_WEBHOOK_TOKEN || ''].filter(Boolean);
-    const result = await processIndicatorOutbox(this.store, this.adapters, {
+    await processIndicatorOutbox(this.store, this.adapters, {
       nowMs: this.now(),
       redactSecrets,
     });
-    if (result.nextAlarmMs !== null) {
-      await this.ctx.storage.setAlarm(result.nextAlarmMs);
+    const [next] = this.store.all(
+      `SELECT MIN(MAX(next_attempt_at, lease_until)) AS at FROM indicator_outbox WHERE status = 'pending'`,
+      [],
+    );
+    if (next && next.at !== null && next.at !== undefined) {
+      await this.ctx.storage.setAlarm(Number(next.at));
     }
   }
 }
