@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openSqliteStore } from '../src/core/store-sqlite.mjs';
 import { createDomain } from '../src/core/domain.mjs';
-import { createMemoryAudioStore } from '../src/core/audio-store.mjs';
+import { createFsAudioStore, createMemoryAudioStore } from '../src/core/audio-store.mjs';
 import { decryptSnapshot, encryptSnapshot, exportBundle, exportSnapshot, importBundle, importSnapshot, pkceS256 } from '../src/core/crypto-utils.mjs';
 import { createWebhookAdapter, processIndicatorOutbox } from '../src/core/indicator.mjs';
 import { createNodeServer } from '../src/server/node-server.mjs';
@@ -617,6 +618,62 @@ test('CodeRabbit #11: exportBundle/importBundle restores voice-memo audio bytes 
   s1.close();
   s2.close();
   s3.close();
+});
+
+test('CodeRabbit 5112376936: exportBundle/importBundle and CLI fail closed when voice-memo audio references exist without audioDir', async (t) => {
+  const dir = tempDir(t);
+  const srcDb = path.join(dir, 'src.sqlite');
+  const srcAudioDir = path.join(dir, 'src-audio');
+  const encPath = path.join(dir, 'bundle.enc.json');
+  const destDb = path.join(dir, 'dest.sqlite');
+  const destAudioDir = path.join(dir, 'dest-audio');
+  const cliPath = path.resolve(process.cwd(), 'src/server/cli.mjs');
+  const passEnv = { ...process.env, QK_BACKUP_PASSPHRASE: 'cli-bundle-passphrase-1234' };
+
+  const s1 = openSqliteStore(srcDb);
+  const a1 = createFsAudioStore(srcAudioDir);
+  const d1 = createDomain(s1);
+  const alice = d1.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const bob = d1.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123' });
+  d1.addContact(alice.id, bob.id, 'Bob', { setDefault: true });
+  const mp3 = new Uint8Array(48);
+  mp3.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], 0);
+  mp3[18] = 0xcd;
+  const key = `audio/${alice.id}/cli-memo.mp3`;
+  await a1.put(key, mp3, { contentType: 'audio/mpeg' });
+  d1.saveDraft(alice.id, { kind: 'voice_memo', audioKey: key, audioMime: 'audio/mpeg', mode: 'web' });
+  const dr = d1.getDraft(alice.id);
+  d1.deliverDraft(alice.id, { mode: 'web', draftId: dr.id, revision: dr.revision, nonce: dr.nonce });
+
+  // Direct API fails closed when audioStore is null and DB references audio.
+  await assert.rejects(() => exportBundle(s1, null), /Audio store required/);
+  const fullSnap = await exportBundle(s1, a1);
+  const sEmpty = openSqliteStore(':memory:');
+  await assert.rejects(() => importBundle(sEmpty, null, fullSnap), /Audio store required/);
+  assert.equal(createDomain(sEmpty).getPrincipalByHandle('alice'), null);
+  sEmpty.close();
+  s1.close();
+
+  // CLI export-encrypted WITHOUT audioDir exits non-zero and writes no bundle file.
+  const expBad = spawnSync(process.execPath, [cliPath, 'export-encrypted', srcDb, encPath], { env: passEnv, encoding: 'utf8' });
+  assert.notEqual(expBad.status, 0);
+  assert.equal(fs.existsSync(encPath), false);
+
+  // CLI export-encrypted WITH audioDir succeeds and embeds the blob.
+  const expOk = spawnSync(process.execPath, [cliPath, 'export-encrypted', srcDb, encPath, srcAudioDir], { env: passEnv, encoding: 'utf8' });
+  assert.equal(expOk.status, 0);
+  assert.equal(JSON.parse(expOk.stdout).audioCount, 1);
+
+  // CLI import-encrypted WITHOUT audioDir exits non-zero without populating destDb.
+  const impBad = spawnSync(process.execPath, [cliPath, 'import-encrypted', encPath, destDb], { env: passEnv, encoding: 'utf8' });
+  assert.notEqual(impBad.status, 0);
+
+  // CLI import-encrypted WITH audioDir succeeds and restores verified audio bytes on disk.
+  const impOk = spawnSync(process.execPath, [cliPath, 'import-encrypted', encPath, destDb, destAudioDir], { env: passEnv, encoding: 'utf8' });
+  assert.equal(impOk.status, 0);
+  assert.equal(JSON.parse(impOk.stdout).restoredAudioCount, 1);
+  const restoredBytes = await createFsAudioStore(destAudioDir).get(key);
+  assert.equal(restoredBytes.bytes[18], 0xcd);
 });
 
 test('CodeRabbit 5111722105: Cloudflare DO /__admin/op is 404 by default, enforces HTTPS + >=32-char Bearer token, provisions accounts, and restores encrypted bundles', async () => {

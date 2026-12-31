@@ -1216,6 +1216,11 @@ export function createDomain(store, opts = {}) {
       return row?.message_id ?? null;
     },
 
+    /** @param {string} principalId */
+    clearCursor(principalId) {
+      return store.run(`DELETE FROM cursors WHERE principal_id = ?`, [principalId]).changes > 0;
+    },
+
     /**
      * Set cursor and mark offered_at (if unset) for an unacknowledged recipient message.
      * NEVER sets acknowledged_at.

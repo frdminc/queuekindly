@@ -1098,6 +1098,31 @@ test('CodeRabbit #2 & #3: Resume aligns cursor before Mark heard, and PlaybackCo
   assert.match(mh.response.outputSpeech.ssml, /Marked heard\. 1 waiting\./);
   assert.ok(srv.domain.getMessageForPrincipal(bob.id, memoA).acknowledgedAt !== null);
   assert.equal(srv.domain.getMessageForPrincipal(bob.id, noteB).acknowledgedAt, null);
+
+  // CodeRabbit 5112375758: resuming ALREADY-acknowledged memo A while cursor points to unread note B
+  // MUST clear the cursor so a subsequent MarkHeardIntent cannot silently acknowledge unread note B.
+  srv.domain.setCursorAndOffer(bob.id, noteB);
+  assert.equal(srv.domain.getCursor(bob.id), noteB);
+  const resAcked = await (
+    await signAskPost(
+      base,
+      pki,
+      skillId,
+      nowMs,
+      makeAsk(
+        { type: 'IntentRequest', requestId: 'c-resume-acked', intent: { name: 'AMAZON.ResumeIntent', slots: {} } },
+        { audioPlayer: { token: `qk-msg:${memoA}`, offsetInMilliseconds: 500 } },
+      ),
+    )
+  ).json();
+  assert.equal(resAcked.response.directives[0].type, 'AudioPlayer.Play');
+  assert.equal(srv.domain.getCursor(bob.id), null);
+
+  const mhAfterAcked = await (
+    await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'IntentRequest', requestId: 'c-mh-acked', intent: { name: 'MarkHeardIntent', slots: {} } }))
+  ).json();
+  assert.match(mhAfterAcked.response.outputSpeech.ssml, /No current message/);
+  assert.equal(srv.domain.getMessageForPrincipal(bob.id, noteB).acknowledgedAt, null);
 });
 
 test('CodeRabbit 5111722108: durable audio_cleanup_queue retries failures in Worker backup, Node timer, and CLI prune', async (t) => {

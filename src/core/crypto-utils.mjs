@@ -178,24 +178,29 @@ export function importSnapshot(store, snapshot, opts = {}) {
  */
 export async function exportBundle(store, audioStore, nowMs = Date.now()) {
   const snapshot = exportSnapshot(store, nowMs);
+  /** @type {Set<string>} */
+  const keys = new Set();
+  for (const row of snapshot.tables.messages ?? []) {
+    if (typeof row?.audio_key === 'string' && row.audio_key) keys.add(row.audio_key);
+  }
+  for (const row of snapshot.tables.drafts ?? []) {
+    if (typeof row?.audio_key === 'string' && row.audio_key) keys.add(row.audio_key);
+  }
+  if (keys.size > 0 && !audioStore) {
+    throw new Error('Audio store required to export snapshot containing voice-memo audio references');
+  }
   /** @type {Record<string, { contentType: string, dataBase64: string }>} */
   const audioBlobs = {};
   if (audioStore) {
-    const keys = new Set();
-    for (const row of snapshot.tables.messages ?? []) {
-      if (typeof row?.audio_key === 'string' && row.audio_key) keys.add(row.audio_key);
-    }
-    for (const row of snapshot.tables.drafts ?? []) {
-      if (typeof row?.audio_key === 'string' && row.audio_key) keys.add(row.audio_key);
-    }
     for (const key of keys) {
       const found = await audioStore.get(key);
-      if (found) {
-        audioBlobs[key] = {
-          contentType: found.contentType,
-          dataBase64: Buffer.from(found.bytes).toString('base64'),
-        };
+      if (!found) {
+        throw new Error(`Export failed: missing audio blob ${key}`);
       }
+      audioBlobs[key] = {
+        contentType: found.contentType,
+        dataBase64: Buffer.from(found.bytes).toString('base64'),
+      };
     }
   }
   return { ...snapshot, audioBlobs };
@@ -209,6 +214,17 @@ export async function exportBundle(store, audioStore, nowMs = Date.now()) {
  * @param {{ replace?: boolean, verifyAudio?: boolean }} [opts]
  */
 export async function importBundle(store, audioStore, snapshot, opts = {}) {
+  /** @type {Set<string>} */
+  const needed = new Set();
+  for (const row of snapshot?.tables?.messages ?? []) {
+    if (typeof row?.audio_key === 'string' && row.audio_key) needed.add(row.audio_key);
+  }
+  for (const row of snapshot?.tables?.drafts ?? []) {
+    if (typeof row?.audio_key === 'string' && row.audio_key) needed.add(row.audio_key);
+  }
+  if (needed.size > 0 && !audioStore) {
+    throw new Error('Audio store required to import snapshot containing voice-memo audio references');
+  }
   importSnapshot(store, snapshot, opts);
   let restoredAudioCount = 0;
   /** @type {string[]} */
@@ -223,13 +239,6 @@ export async function importBundle(store, audioStore, snapshot, opts = {}) {
     }
   }
   if (audioStore && opts.verifyAudio !== false) {
-    const needed = new Set();
-    for (const row of snapshot?.tables?.messages ?? []) {
-      if (typeof row?.audio_key === 'string' && row.audio_key) needed.add(row.audio_key);
-    }
-    for (const row of snapshot?.tables?.drafts ?? []) {
-      if (typeof row?.audio_key === 'string' && row.audio_key) needed.add(row.audio_key);
-    }
     for (const key of needed) {
       const check = await audioStore.get(key);
       if (!check) {

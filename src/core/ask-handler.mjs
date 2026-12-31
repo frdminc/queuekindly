@@ -447,6 +447,8 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
     if (!url) return null;
     if (msg.acknowledgedAt === null) {
       domain.setCursorAndOffer(principal.id, msg.id);
+    } else {
+      domain.clearCursor(principal.id);
     }
     return buildAudioPlayDirective(msg, url, displayName, offsetMs);
   }
@@ -594,6 +596,8 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
           if (msg && url) {
             if (msg.acknowledgedAt === null) {
               domain.setCursorAndOffer(principal.id, msg.id);
+            } else {
+              domain.clearCursor(principal.id);
             }
             // Silent touch launch of AudioPlayer.Play (no outputSpeech, ends voice session).
             reply = {
