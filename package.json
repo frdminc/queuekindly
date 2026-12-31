@@ -1,0 +1,1 @@
+{"name":"queuekindly-prototype","version":"0.1.0","private":true,"type":"module","scripts":{"test":"node --test prototype.test.mjs","demo":"node demo.mjs"},"engines":{"node":">=20"}}

@@ -1,0 +1,22 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName":"queue kindly",
+      "intents":[
+        {"name":"ComposeIntent","samples":["send a note","compose a note"]},
+        {"name":"DictateIntent","slots":[{"name":"note","type":"AMAZON.SearchQuery"}],"samples":["note says {note}","message is {note}"]},
+        {"name":"DeliverIntent","samples":["deliver","deliver note"]},
+        {"name":"ListenIntent","samples":["listen to letters","listen to messages"]},
+        {"name":"AgainIntent","samples":["again","play again"]},
+        {"name":"NextMessageIntent","samples":["next message","advance"]},
+        {"name":"MarkHeardIntent","samples":["mark heard","mark this heard"]},
+        {"name":"ReviewDraftIntent","samples":["review draft"]},
+        {"name":"AMAZON.HelpIntent","samples":[]},
+        {"name":"AMAZON.StopIntent","samples":[]},
+        {"name":"AMAZON.CancelIntent","samples":[]},
+        {"name":"AMAZON.FallbackIntent","samples":[]}
+      ],
+      "types":[]
+    }
+  }
+}
