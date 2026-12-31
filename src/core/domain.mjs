@@ -19,6 +19,7 @@ export const WEB_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const URGENT_WINDOW_MS = 60 * 60 * 1000;
 export const ACK_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 export const MAX_MESSAGE_LEN = 500;
+const DUMMY_PASSWORD_HASH = hashPassword('queuekindly-dummy-timing-equalizer');
 
 export class DomainError extends Error {
   /**
@@ -270,9 +271,15 @@ export function createDomain(store, opts = {}) {
     /** @param {string} handle @param {string} password */
     authenticatePassword(handle, password) {
       const h = validateHandle(handle);
-      if (!h || typeof password !== 'string') return null;
+      if (!h || typeof password !== 'string') {
+        verifyPassword(typeof password === 'string' ? password : '', DUMMY_PASSWORD_HASH);
+        return null;
+      }
       const row = store.get(`SELECT * FROM principals WHERE handle = ?`, [h]);
-      if (!row) return null;
+      if (!row) {
+        verifyPassword(password, DUMMY_PASSWORD_HASH);
+        return null;
+      }
       if (!verifyPassword(password, row.password_hash)) return null;
       return publicPrincipal(row);
     },
@@ -755,8 +762,14 @@ export function createDomain(store, opts = {}) {
             return { status: 'review_required', reason: 'voice_proof_mismatch' };
           }
         } else {
+          // Touch on Echo Show may confirm a touch or voice draft (e.g. when require_touch_confirm is enabled).
+          // Web proof may only confirm a web draft; voice can never confirm touch or web drafts.
+          const modeAllowed =
+            proof.mode === 'touch'
+              ? draft.mode === 'touch' || draft.mode === 'voice'
+              : draft.mode === proof.mode;
           const validToken =
-            draft.mode === proof.mode &&
+            modeAllowed &&
             proof.draftId === draft.id &&
             Number(proof.revision) === Number(draft.revision) &&
             typeof proof.nonce === 'string' &&

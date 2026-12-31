@@ -17,7 +17,7 @@ This repository contains two runnable surfaces:
    - `src/cloudflare/worker.mjs` & `src/cloudflare/wrangler.toml.example`: Cloudflare Worker + `QueueKindlyVault` Durable Object with alarm-driven outbox retries and daily encrypted AES-256-GCM R2 snapshot exports.
 2. **Original offline synthetic prototype harness (`prototype.mjs`, `demo.mjs`)** — preserved unchanged for offline synthetic ASK-shaped JSON demonstrations and regression checks. Never expose `prototype.mjs` to the Internet.
 
-No Alexa skill has been created, verified on physical hardware, certified, or deployed live yet. See [docs/architecture-ha.md](docs/architecture-ha.md) and [docs/policy-and-acceptance.md](docs/policy-and-acceptance.md).
+No Alexa skill has been verified on physical hardware, certified, or deployed live yet. See [docs/architecture-ha.md](docs/architecture-ha.md), [docs/policy-and-acceptance.md](docs/policy-and-acceptance.md), [docs/ask-gui-import.md](docs/ask-gui-import.md), and [docs/cloudflare-staging-checklist.md](docs/cloudflare-staging-checklist.md).
 
 ## Run Tests & Demo
 

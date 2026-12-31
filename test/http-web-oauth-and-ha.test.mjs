@@ -134,13 +134,33 @@ test('Node HTTP server: health/ready, Silk UI CSP & AGPL §13, OAuth 2.0 Househo
   });
   assert.equal(noCsrf.status, 403);
 
-  // Two-step Review -> Deliver with Idempotency-Key.
+  // Two-step Review -> Disarm (Edit preserves paused draft) -> Re-review -> Deliver with Idempotency-Key.
   const revRes = await fetch(`${base}/api/drafts/review`, {
     method: 'POST',
     headers: { Cookie: cookie, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
     body: JSON.stringify({ text: 'Private web note' }),
   });
-  const { draft } = await revRes.json();
+  const { draft: initialDraft } = await revRes.json();
+  const disarmRes = await fetch(`${base}/api/drafts/disarm`, {
+    method: 'POST',
+    headers: { Cookie: cookie, 'X-CSRF-Token': csrf },
+  });
+  assert.equal(disarmRes.status, 200);
+  assert.equal((await disarmRes.json()).draft.text, 'Private web note');
+  const blockedDeliver = await fetch(`${base}/api/drafts/deliver`, {
+    method: 'POST',
+    headers: { Cookie: cookie, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ draftId: initialDraft.id, revision: initialDraft.revision, nonce: initialDraft.nonce }),
+  });
+  assert.equal((await blockedDeliver.json()).status, 'review_required');
+
+  // Re-review to get a fresh confirmation window and deliver.
+  const rev2 = await fetch(`${base}/api/drafts/review`, {
+    method: 'POST',
+    headers: { Cookie: cookie, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Private web note' }),
+  });
+  const { draft } = await rev2.json();
   const del1 = await fetch(`${base}/api/drafts/deliver`, {
     method: 'POST',
     headers: { Cookie: cookie, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json', 'Idempotency-Key': 'k1' },
@@ -154,6 +174,34 @@ test('Node HTTP server: health/ready, Silk UI CSP & AGPL §13, OAuth 2.0 Househo
   assert.equal((await del1.json()).status, 'sent');
   assert.equal((await del2.json()).status, 'sent');
   assert.equal(srv.domain.getInbox(bob.id).length, 1);
+
+  // Reusing the same Idempotency-Key on a different endpoint must NOT replay the deliver receipt.
+  const crossIdem = await fetch(`${base}/api/messages/nonexistent/ack`, {
+    method: 'POST',
+    headers: { Cookie: cookie, 'X-CSRF-Token': csrf, 'Idempotency-Key': 'k1' },
+  });
+  assert.equal(crossIdem.status, 404);
+
+  // Malformed JSON must return HTTP 400 (never 500).
+  const badApiJson = await fetch(`${base}/api/drafts/review`, {
+    method: 'POST',
+    headers: { Cookie: cookie, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
+    body: '{bad json',
+  });
+  assert.equal(badApiJson.status, 400);
+  const badOauthJson = await fetch(`${base}/oauth/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{bad json',
+  });
+  assert.equal(badOauthJson.status, 400);
+
+  // GET /oauth/authorize without response_type=code must fail 400.
+  const badAuthz = await fetch(
+    `${base}/oauth/authorize?client_id=${encodeURIComponent(oauthClient.clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}`,
+    { headers: { Cookie: cookie } },
+  );
+  assert.equal(badAuthz.status, 400);
 
   // OAuth 2.0 Authorization Code + PKCE flow for Bob.
   const bobLogin = await fetch(`${base}/login`, {

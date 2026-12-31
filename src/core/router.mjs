@@ -104,6 +104,34 @@ async function readBoundedBytes(request, maxBytes = MAX_BODY_BYTES) {
 }
 
 /**
+ * Parse a JSON request body strictly, mapping syntax errors to HTTP 400.
+ * @param {Uint8Array} rawBytes
+ */
+function parseJsonBody(rawBytes) {
+  const text = Buffer.from(rawBytes).toString('utf8');
+  if (!text.trim()) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new DomainError('invalid_json', 'Malformed JSON body.', 400);
+  }
+}
+
+/**
+ * Scope and validate optional web Idempotency-Key header.
+ * @param {string | null} rawKey
+ * @param {string} pathname
+ */
+function scopedIdempotencyKey(rawKey, pathname) {
+  if (rawKey === null) return null;
+  const trimmed = rawKey.trim();
+  if (!trimmed || trimmed.length > 128) {
+    throw new DomainError('invalid_idempotency_key', 'Idempotency-Key must be 1-128 characters.', 400);
+  }
+  return `web:${pathname}:${trimmed}`;
+}
+
+/**
  * Create a Fetch-standard request handler over a SqlStore.
  * @param {{
  *   store: import('./store-sqlite.mjs').SqlStore,
@@ -339,7 +367,7 @@ export function createAppHandler(opts) {
           const rawBytes = await readBoundedBytes(request);
           params = new URLSearchParams(Buffer.from(rawBytes).toString('utf8'));
         }
-        const responseType = params.get('response_type') ?? 'code';
+        const responseType = method === 'GET' ? url.searchParams.get('response_type') : (params.get('response_type') ?? 'code');
         const clientId = params.get('client_id') ?? '';
         const redirectUri = params.get('redirect_uri') ?? '';
         const state = params.get('state') ?? '';
@@ -414,7 +442,7 @@ export function createAppHandler(opts) {
         /** @type {Record<string, string>} */
         let fields = {};
         if (contentType.includes('application/json')) {
-          fields = JSON.parse(Buffer.from(rawBytes).toString('utf8'));
+          fields = parseJsonBody(rawBytes);
         } else {
           const sp = new URLSearchParams(Buffer.from(rawBytes).toString('utf8'));
           for (const [k, v] of sp.entries()) fields[k] = v;
@@ -481,15 +509,15 @@ export function createAppHandler(opts) {
         // All mutating API routes require CSRF validation.
         checkCsrf(request, session);
 
-        const idemKey = request.headers.get('idempotency-key');
+        const idemKey = scopedIdempotencyKey(request.headers.get('idempotency-key'), pathname);
         if (idemKey) {
-          const cached = domain.getReceipt(pid, `web:${idemKey}`);
+          const cached = domain.getReceipt(pid, idemKey);
           if (cached) return jsonRes(200, cached);
         }
 
         if (method === 'POST' && pathname === '/api/drafts/review') {
           const rawBytes = await readBoundedBytes(request);
-          const body = JSON.parse(Buffer.from(rawBytes).toString('utf8') || '{}');
+          const body = parseJsonBody(rawBytes);
           const draft = domain.saveDraft(pid, {
             text: body.text,
             recipientId: body.recipientId || undefined,
@@ -501,7 +529,7 @@ export function createAppHandler(opts) {
 
         if (method === 'POST' && pathname === '/api/drafts/deliver') {
           const rawBytes = await readBoundedBytes(request);
-          const body = JSON.parse(Buffer.from(rawBytes).toString('utf8') || '{}');
+          const body = parseJsonBody(rawBytes);
           const result = domain.deliverDraft(pid, {
             mode: 'web',
             draftId: body.draftId,
@@ -509,12 +537,17 @@ export function createAppHandler(opts) {
             nonce: body.nonce,
           });
           if (idemKey && result.status === 'sent') {
-            domain.saveReceipt(pid, `web:${idemKey}`, result);
+            domain.saveReceipt(pid, idemKey, result);
           }
           if (result.status === 'sent' && opts.onOutboxEnqueued) {
             await opts.onOutboxEnqueued();
           }
           return jsonRes(result.status === 'urgent_rate_limited' ? 429 : 200, result);
+        }
+
+        if (method === 'POST' && pathname === '/api/drafts/disarm') {
+          domain.invalidateConfirmation(pid);
+          return jsonRes(200, { ok: true, draft: domain.getDraft(pid) });
         }
 
         if (method === 'POST' && pathname === '/api/drafts/cancel') {
@@ -527,7 +560,7 @@ export function createAppHandler(opts) {
           const messageId = decodeURIComponent(ackMatch[1]);
           const result = domain.acknowledgeMessageById(pid, messageId);
           if (idemKey && result.status === 'acknowledged') {
-            domain.saveReceipt(pid, `web:${idemKey}`, result);
+            domain.saveReceipt(pid, idemKey, result);
           }
           if (result.status === 'acknowledged' && opts.onOutboxEnqueued) {
             await opts.onOutboxEnqueued();
@@ -537,7 +570,7 @@ export function createAppHandler(opts) {
 
         if (method === 'POST' && pathname === '/api/settings') {
           const rawBytes = await readBoundedBytes(request);
-          const body = JSON.parse(Buffer.from(rawBytes).toString('utf8') || '{}');
+          const body = parseJsonBody(rawBytes);
           const result = domain.setSettings(pid, {
             focusMode: body.focusMode,
             urgentOptIn: body.urgentOptIn,

@@ -579,6 +579,13 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
         domain.invalidateConfirmation(principal.id);
         reply = buildResponse('Stopped.', { endSession: true });
         break;
+      case 'AMAZON.NavigateHomeIntent':
+        domain.invalidateConfirmation(principal.id);
+        reply = buildResponse(show ? '' : 'Home.', {
+          visual: apl('home'),
+          endSession: !show,
+        });
+        break;
       case 'AMAZON.HelpIntent':
         reply = buildResponse('Send a note, listen to letters, or review draft.', {
           listen: true,

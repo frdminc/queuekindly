@@ -164,7 +164,7 @@ export function verifyCertChain(pemText, opts = {}) {
 
   const top = certs[certs.length - 1];
   let anchored = false;
-  if (rootFingerprints.has(top.fingerprint256)) {
+  if (top.ca && rootFingerprints.has(top.fingerprint256)) {
     anchored = true;
   } else {
     for (const root of roots) {

@@ -178,6 +178,37 @@ test('requireTouchConfirm, Focus Mode suppression/restore, Urgent opt-in + rate 
   assert.match(ssml(handleAskEnvelope(h.domain, h.env('DeliverIntent', { token: h.tokA }))), /screen or web/);
   assert.equal(h.domain.getInbox(h.bob.id).length, 0);
 
+  // Echo Show touch Deliver on that voice-dictated draft succeeds silently with exact (id, revision, nonce).
+  const td = h.domain.getDraft(h.alice.id);
+  const touchSend = handleAskEnvelope(
+    h.domain,
+    h.env(null, { token: h.tokA, show: true, args: ['deliver', td.id, td.revision, td.nonce] }),
+  );
+  assert.equal(touchSend.response.outputSpeech, undefined);
+  assert.equal(touchSend.response.shouldEndSession, undefined);
+  assert.equal(touchSend.response.directives[0].datasources.viewData.statusBanner, 'Sent.');
+  assert.equal(h.domain.getInbox(h.bob.id).length, 1);
+
+  // Conversely, a touch-reviewed draft can NEVER be committed by voice Deliver even when requireTouchConfirm=false.
+  h.domain.setSettings(h.alice.id, { requireTouchConfirm: false });
+  handleAskEnvelope(
+    h.domain,
+    h.env(null, { token: h.tokA, show: true, args: ['review'], components: { draftText: 'Draft via screen' } }),
+  );
+  assert.match(ssml(handleAskEnvelope(h.domain, h.env('DeliverIntent', { token: h.tokA }))), /Review draft/);
+  h.domain.discardDraft(h.alice.id);
+
+  // AMAZON.NavigateHomeIntent disarms an active voice Deliver confirmation.
+  handleAskEnvelope(h.domain, h.env('DictateIntent', { token: h.tokA, slots: { note: { value: 'Check nav home' } } }));
+  handleAskEnvelope(h.domain, h.env('AMAZON.NavigateHomeIntent', { token: h.tokA, show: true }));
+  assert.match(ssml(handleAskEnvelope(h.domain, h.env('DeliverIntent', { token: h.tokA }))), /Review draft/);
+  h.domain.discardDraft(h.alice.id);
+
+  // Ack the touch-only test note so bob's queue is clean for the urgency assertions below.
+  const firstBobNote = h.domain.getInbox(h.bob.id)[0];
+  h.domain.acknowledgeMessageById(h.bob.id, firstBobNote.id);
+  h.domain.setSettings(h.alice.id, { requireTouchConfirm: true });
+
   // Urgent blocked until Bob explicitly opts in (max 1/hour).
   assert.throws(() => h.domain.saveDraft(h.alice.id, { text: 'Need help', urgent: true, mode: 'web' }), /not opted in/);
   h.domain.setSettings(h.bob.id, { urgentOptIn: true, urgentMaxPerHour: 1 });
@@ -209,10 +240,10 @@ test('requireTouchConfirm, Focus Mode suppression/restore, Urgent opt-in + rate 
   h.domain.acknowledgeMessageById(h.bob.id, urgentMsg.id);
   assert.equal(h.domain.getIndicatorState(h.bob.id).desiredState, 'yellow');
 
-  // Advance clock 100 days and prune: old acknowledged message pruned, UNREAD message preserved!
+  // Advance clock 100 days and prune: both old acknowledged messages pruned, UNREAD message preserved!
   h.nowRef.t += 100 * 86_400_000;
   const pruned = h.domain.pruneExpired();
-  assert.equal(pruned.ackMessages, 1);
+  assert.equal(pruned.ackMessages, 2);
   assert.equal(h.domain.getInbox(h.bob.id).length, 1);
   h.store.close();
 });

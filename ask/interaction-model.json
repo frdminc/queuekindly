@@ -48,7 +48,8 @@
             }
           ],
           "samples": [
-            "urgent note says {note}"
+            "urgent note says {note}",
+            "urgent message is {note}"
           ]
         },
         {
@@ -105,6 +106,10 @@
         },
         {
           "name": "AMAZON.CancelIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.NavigateHomeIntent",
           "samples": []
         },
         {

@@ -195,12 +195,16 @@ export const APP_JS = `
     currentDraft = data.draft;
     var reviewBox = document.getElementById('review-box');
     var composeBox = document.getElementById('compose-box');
-    if (currentDraft) {
+    if (currentDraft && currentDraft.confirmedUntil > Date.now()) {
       document.getElementById('review-recipient').textContent = 'To ' + currentDraft.recipientLabel + (currentDraft.urgent ? ' (URGENT)' : '');
       document.getElementById('review-text').textContent = currentDraft.text;
       reviewBox.classList.remove('hidden');
       composeBox.classList.add('hidden');
     } else {
+      if (currentDraft && !document.getElementById('note-text').value) {
+        document.getElementById('note-text').value = currentDraft.text;
+        document.getElementById('note-urgent').checked = Boolean(currentDraft.urgent);
+      }
       reviewBox.classList.add('hidden');
       composeBox.classList.remove('hidden');
     }
@@ -321,8 +325,8 @@ export const APP_JS = `
     if (!currentDraft) return;
     document.getElementById('note-text').value = currentDraft.text;
     document.getElementById('note-urgent').checked = Boolean(currentDraft.urgent);
-    api('POST', '/api/drafts/cancel', {})
-      .then(function () { setStatus('Editing draft. Nothing was sent.'); return refresh(); })
+    api('POST', '/api/drafts/disarm', {})
+      .then(function () { setStatus('Editing draft. Confirmation disarmed; nothing was sent.'); return refresh(); })
       .catch(function (err) { setStatus(err.message); });
   });
 
@@ -432,6 +436,7 @@ export function renderOAuthConsentPage(opts) {
         <p class="meta">Amazon Household tip: verify this matches the active adult account in your Alexa app before linking.</p>
         <form method="post" action="/oauth/authorize" class="row" style="margin-top:16px">
           <input type="hidden" name="csrf" value="${escapeXml(opts.csrfToken)}">
+          <input type="hidden" name="response_type" value="code">
           <input type="hidden" name="client_id" value="${escapeXml(opts.clientId)}">
           <input type="hidden" name="redirect_uri" value="${escapeXml(opts.redirectUri)}">
           <input type="hidden" name="state" value="${escapeXml(opts.state)}">
