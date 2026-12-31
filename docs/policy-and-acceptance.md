@@ -1,13 +1,13 @@
 # Policy Gate, Voice-Memo Feasibility, Acceptance Gates & Roadmap
 
-## Core Product Requirement & Unresolved Delivery Choice
+## Core Product Requirement & V1 Delivery Choice (Option A Confirmed)
 
 - **Prior baseline requirement** (2026-12-31 handoff & v0.1 `README.md` at `0c2839c`): normal arrival is **silent** (no spoken content or automatic readout; steady lamp and/or count cue only); the recipient pulls messages on demand and explicitly marks each heard; urgent notifications require explicit opt-in.
-- **Corrected requirement** (Daniel, 2026-12-31): *"Users should be able to exchange voice memos, although they can also use TTS and STT. The main function is to act like a queued Alexa announce."*
-- **Unresolved product choice (do NOT conflate):** Does *"queued Alexa announce"* mean:
-  - **Option A — Silent arrival + recipient-pulled voice-memo playback** (preserves the original non-interrupting arrival invariant; user asks to hear queued memos when ready), **or**
-  - **Option B — Deferred/scheduled or Focus-Mode-release automatic spoken playback** (would act closer to a timed announcement, and also faces Alexa platform constraints because Reminders, Proactive Events, and uninvoked custom skills do not provide arbitrary unsolicited voice-memo playback)?
-- Phase 1 implements the **silent-arrival, recipient-pulled STT/TTS + APL text baseline** (with voice-memo metadata columns ready). Do not treat silent pull and deferred auto-announce as equivalent until Daniel confirms which delivery behavior is desired.
+- **Corrected requirement** (operator, 2026-12-31): *"Users should be able to exchange voice memos, although they can also use TTS and STT. The main function is to act like a queued Alexa announce."*
+- **V1 delivery choice confirmed (`2026-12-31` — Option A):**
+  - **Selected for V1 — Option A — Silent arrival + recipient-pulled voice-memo and text playback on demand** (preserves the non-interrupting arrival invariant, fits stock Alexa devices, and requires explicit `Mark heard` acknowledgement).
+  - **Out of V1 scope — Option B — Deferred/scheduled or Focus-Mode-release automatic spoken playback** (still faces unverified Alexa platform and policy constraints for private memos).
+- Phase 1 implements the **silent-arrival, recipient-pulled STT/TTS + APL text baseline** plus local voice-memo / `AudioPlayer` core (not yet verified live on hardware). Do not claim Option B automatic playback is supported.
 
 ## Naming Direction, Current ASK Skill State & Beta/Certification Rules
 
@@ -43,7 +43,7 @@
 
 ### Open Architectural Questions (Before Phase 2 Voice-Memo Implementation)
 
-1. **Silent recipient-pulled vs deferred auto-announce:** Confirm Option A vs Option B above.
+1. **Silent recipient-pulled vs deferred auto-announce (Resolved for V1: Option A):** operator confirmed **Option A** on `2026-12-31` — silent arrival (lamp/count cue only) + recipient-pulled voice-memo and text playback on demand. Option B remains out of V1 scope and unverified on Alexa.
 2. **Echo-only sender asymmetry (if ASK cannot capture raw Echo mic audio):** If an older household member only speaks to a stock Echo (no phone/tablet handy), is *receive real voice memos on Echo + reply via Alexa STT/TTS (or Echo Show typing)* acceptable, or should we also add a one-tap web/companion recorder or dial-in voicemail bridge?
 3. **Audio format / transcoding:** Chrome/Android `MediaRecorder` typically outputs WebM/Opus (not listed in `AudioPlayer` formats), while Safari/iOS outputs AAC/MP4 (`.m4a`, supported by `AudioPlayer`). Phase 2 must choose between client-side MP3/AAC encoding in the browser vs an external transcoding worker (Cloudflare Workers cannot run native `ffmpeg` directly).
 4. **Optional STT transcription of voice memos:** Helpful for silent reading on Echo Show / web UI, accessibility, and automated safety screening if required by §11(e). Decide whether transcription is opt-in and where it runs (cost & privacy).
