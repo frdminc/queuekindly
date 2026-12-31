@@ -1,0 +1,51 @@
+# Secret-free Wrangler template for QueueKindly on Cloudflare Workers + SQLite Durable Objects.
+# Copy to wrangler.toml (gitignored) only after explicit operator approval to provision.
+# Never commit account IDs, zone IDs, secrets, or tokens to this repository.
+
+name = "queuekindly"
+main = "src/cloudflare/worker.mjs"
+compatibility_date = "2026-08-04"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+SKILL_DISPLAY_NAME = "Queue Kindly"
+COOKIE_SECURE = "true"
+SOURCE_URL = "https://github.com/frdminc/queuekindly"
+# ASK_SKILL_IDS = "amzn1.ask.skill.REPLACE_AFTER_APPROVAL"
+# PUBLIC_ORIGIN = "https://REPLACE_AFTER_APPROVAL"
+# OPERATOR_NAME = "REPLACE_WITH_OPERATOR_OR_ORG"
+# PRIVACY_CONTACT = "REPLACE_WITH_CONTACT_EMAIL_OR_URL"
+
+[durable_objects]
+bindings = [
+  { name = "VAULT", class_name = "QueueKindlyVault" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["QueueKindlyVault"]
+
+# Optional encrypted backup bucket (R2). Set BACKUP_PASSPHRASE via `wrangler secret put`.
+# [[r2_buckets]]
+# binding = "BACKUP_BUCKET"
+# bucket_name = "queuekindly-backups"
+
+# Optional voice-memo audio blob bucket (R2). Set AUDIO_SIGNING_SECRET via `wrangler secret put`.
+# [[r2_buckets]]
+# binding = "AUDIO_BUCKET"
+# bucket_name = "queuekindly-audio"
+
+# Daily encrypted snapshot backup at 04:17 UTC
+# [triggers]
+# crons = ["17 4 * * *"]
+
+# Configure secrets ONLY with `wrangler secret put`:
+# - OAUTH_CLIENTS_JSON
+# - ASK_SKILL_IDS (or keep in [vars])
+# - VOICEMONKEY_TOKEN
+# - INDICATOR_WEBHOOK_TOKEN
+# - BACKUP_PASSPHRASE
+# - AUDIO_SIGNING_SECRET
+# - ADMIN_TOKEN (optional temporary >=32-char token for initial DO provisioning or
+#   encrypted-backup restore via POST /__admin/op; delete immediately afterward with
+#   `wrangler secret delete ADMIN_TOKEN` so /__admin/op returns 404 in normal operation)
