@@ -867,7 +867,7 @@ test('Web CSP inline-style removal, defaultRecipientId, /api/alexa/revoke, indic
   const pki = createTestAskPki({ nowMs });
   const skillId = 'amzn1.ask.skill.parity-test';
   const redirectUri = 'https://layla.amazon.com/api/skill/link/PARITY';
-  const oauthClient = { clientId: 'alexa-parity', clientSecret: 'parity-secret-1234', redirectUris: [redirectUri] };
+  const oauthClient = { clientId: 'alexa-parity', clientSecret: 'test-oauth-client-secret', redirectUris: [redirectUri] };
 
   const srv = createNodeServer({
     dbPath,

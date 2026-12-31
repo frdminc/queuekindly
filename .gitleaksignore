@@ -1,0 +1,2 @@
+# Synthetic OAuth test fixture in commit 60fa99e (renamed in subsequent commit); no real secret.
+60fa99e073d02921bb088b4b955259ddcfa5945b:test/http-web-oauth-and-ha.test.mjs:generic-api-key:870
