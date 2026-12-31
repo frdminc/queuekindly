@@ -18,7 +18,8 @@ Do **not** create another skill. Once the initial default model build finishes o
    - Toggle **Alexa Presentation Language** **ON**.
    - Enable standard Echo Show hub viewports (Hub Landscape Small/Medium/Large, Hub Round Small optional) so Echo Show testing supports `RenderDocument` and `EditText`.
    - Click **Save Interfaces**, then click **Build Model** again.
-6. **STOP before these sections** until explicit approval and the staging HTTPS URL are ready:
+6. **Do NOT enable `AudioPlayer` yet** — Phase 1 covers the STT/TTS + APL text baseline; `AudioPlayer` requires adding `AMAZON.PauseIntent` / `AMAZON.ResumeIntent`, playback event handlers, and resolving the Amazon §11(e) + private voice-memo streaming inquiry first (see [policy-and-acceptance.md](policy-and-acceptance.md)).
+7. **STOP before these sections** until explicit approval and the staging HTTPS URL are ready:
    - **Endpoint** (wait for approved staging HTTPS endpoint `/alexa` with CA-trusted TLS)
    - **Account Linking** (wait for approved OAuth client credentials & redirect URIs)
    - **Distribution / Availability / Beta Test** (wait for explicit approval before Beta invites)

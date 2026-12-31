@@ -7,7 +7,7 @@ This runbook documents the exact staging preparation for QueueKindly's primary H
 | Resource | Tier | Cost | Included Limits | Notes |
 | --- | --- | --- | --- | --- |
 | Cloudflare Workers + SQLite Durable Objects | Workers Free | **$0/mo** | 100,000 requests/day; 100,000 DO requests/day; 13,000 GB-s/day; 5 GB total storage | Typical family traffic (~50–200 req/day) uses <1% of daily caps. |
-| Cloudflare R2 (encrypted daily snapshot backups) | R2 Free allowance | **$0/mo** | 10 GB storage/mo; 1M Class A ops/mo; 10M Class B ops/mo | Cloudflare may require a payment method on file to activate R2 even within free tier — confirm before enabling. |
+| Cloudflare R2 (encrypted daily snapshot backups + future Phase 2 voice memos) | R2 Free allowance | **$0/mo** | 10 GB storage/mo; 1M Class A ops/mo; 10M Class B ops/mo; $0 egress | Cloudflare may require a payment method on file to activate R2 even within free tier — confirm before enabling. Note: Phase 2 voice memos recorded as WebM/Opus on Chrome/Android require an MP3/AAC encoding or external transcoding decision before `AudioPlayer` streaming (Workers cannot run native `ffmpeg`). |
 | Cloudflare Workers Paid (optional future upgrade) | Paid | $5/mo | Monthly pooled limits + higher Time Travel / caps | Not needed for pilot; upgrade only if daily limits are hit. |
 | Voice Monkey routine triggers (optional lamp adapter) | Free | $0/mo | 3 triggers, 200 requests/month | Desired-state transitions only (`off`/`yellow`/`urgent`), never polling. |
 

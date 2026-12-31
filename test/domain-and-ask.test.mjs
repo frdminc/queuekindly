@@ -121,6 +121,8 @@ test('Bug #2 & #4 fix: ALL Echo Show APL UserEvent actions are 100% silent, use 
   assert.equal(read.response.outputSpeech, undefined);
   assert.equal(read.response.shouldEndSession, undefined);
   const msg = h.domain.getInbox(h.bob.id)[0];
+  assert.equal(msg.kind, 'text');
+  assert.equal(msg.audioKey, null);
   assert.equal(msg.offeredAt, null);
 
   const ack = handleAskEnvelope(h.domain, h.env(null, { token: h.tokB, show: true, args: ['ack', msg.id] }));

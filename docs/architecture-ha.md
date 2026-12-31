@@ -1,6 +1,11 @@
 # QueueKindly Architecture & High Availability
 
-If it can wait, queue it.
+If it can wait, queue it. QueueKindly's core product goal is a **queued, recipient-pulled alternative to live Alexa Announcements**: invited household members can exchange **voice memos** (Phase 2, recorded on capable web/mobile clients and streamed via `AudioPlayer` pending Amazon clarification) as well as **STT/TTS text notes** (implemented in Phase 1). Arrivals are silent by default.
+
+## Phase 1 Baseline vs Phase 2 Voice-Memo Path
+
+- **Implemented in Phase 1:** Transactional text/STT/TTS messaging (`kind = 'text'`), APL 1.6 silent Echo Show screens, Household OAuth + PKCE, official ASK `Signature-256` verification, Focus Mode, opted-in rate-limited urgency, indicator outbox, Silk/web UI, and nullable voice-memo metadata columns (`kind`, `audio_key`, `audio_mime`, `audio_duration_ms`, `transcript`) ready for Phase 2.
+- **Planned for Phase 2 (blocked on Amazon policy reply & format decision):** Companion web/mobile `MediaRecorder` upload into Cloudflare R2 + short-lived HMAC-signed HTTPS:443 `AudioPlayer.Play` URLs (never SSML `<audio>`, which forbids customer-specific/sensitive content, and never Alexa Reminders). Browser `WebM/Opus` -> `MP3`/`AAC` encoding/transcoding strategy remains an open design decision; Echo Show Silk `getUserMedia` must be treated as unavailable until hardware-tested. See [policy-and-acceptance.md](policy-and-acceptance.md).
 
 ## Dual-Target Storage & HA Design
 
