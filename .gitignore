@@ -5,3 +5,14 @@ state.json
 .env.*
 *.log
 *.tgz
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.bak
+*.enc
+wrangler.toml
+.dev.vars
+.wrangler/

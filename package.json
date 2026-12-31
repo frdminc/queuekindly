@@ -1,1 +1,18 @@
-{"name":"queuekindly-prototype","version":"0.1.0","private":true,"type":"module","scripts":{"test":"node --test prototype.test.mjs","demo":"node demo.mjs"},"engines":{"node":">=20"}}
+{
+  "name": "queuekindly",
+  "version": "0.2.0",
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "test": "node --test prototype.test.mjs test/*.test.mjs",
+    "test:prototype": "node --test prototype.test.mjs",
+    "test:server": "node --test test/*.test.mjs",
+    "demo": "node demo.mjs",
+    "start": "node src/server/node-server.mjs",
+    "cli": "node src/server/cli.mjs"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}
