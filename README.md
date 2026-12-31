@@ -1,6 +1,6 @@
 # QueueKindly
 
-**If it can wait, queue it.** QueueKindly is an open-source (`AGPL-3.0-or-later`), considerate asynchronous communication service — designed as a **queued, recipient-pulled alternative to live Alexa Announcements** where invited household members can exchange **voice memos** (Phase 2, pending Amazon §11(e)/`AudioPlayer` clarification) as well as **STT and TTS text notes** (Phase 1 baseline) — to reduce avoidable interruptions and protect concentration, including for people with ADHD, without requiring diagnosis disclosure. **QueueKindly is not a medical device or emergency service.**
+**If it can wait, queue it.** QueueKindly is an open-source (`AGPL-3.0-or-later`), considerate asynchronous communication service — aimed at working like a **queued alternative to live Alexa Announcements** where invited household members can exchange **voice memos** (Phase 2, pending Amazon capture/§11(e)/`AudioPlayer` clarification) as well as **STT and TTS text notes** (Phase 1 baseline) — to reduce avoidable interruptions and protect concentration, including for people with ADHD, without requiring diagnosis disclosure. **QueueKindly is not a medical device or emergency service.** See [docs/policy-and-acceptance.md](docs/policy-and-acceptance.md) for verified constraints, unverified capture areas, and the unresolved silent-pull vs deferred-announce product choice.
 
 ## Status (v0.2.0 — Phase 1 HA Core)
 
