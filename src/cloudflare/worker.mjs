@@ -3,6 +3,7 @@
 // Single-writer transactional SQLite guarantees zero split-brain and independence from any single VPS.
 // Scheduled handler writes AES-256-GCM encrypted portable snapshots to R2 (BACKUP_BUCKET).
 import { createDoStore } from '../core/store-do.mjs';
+import { createR2AudioStore } from '../core/audio-store.mjs';
 import { createAppHandler } from '../core/router.mjs';
 import { encryptSnapshot, exportSnapshot } from '../core/crypto-utils.mjs';
 import {
@@ -33,6 +34,8 @@ function parseEnvConfig(env) {
     oauthClients,
     cookieSecure: env.COOKIE_SECURE !== 'false',
     sourceUrl: env.SOURCE_URL || 'https://github.com/frdminc/queuekindly',
+    audioSigningSecret: env.AUDIO_SIGNING_SECRET || '',
+    publicOrigin: env.PUBLIC_ORIGIN || '',
   };
 }
 
@@ -59,8 +62,10 @@ export class QueueKindlyVault {
     this.store = createDoStore(ctx.storage.sql, ctx.storage);
     this.now = env.__now ?? (() => Date.now());
     this.adapters = buildAdapters(env);
+    this.audioStore = env.AUDIO_BUCKET ? createR2AudioStore(env.AUDIO_BUCKET) : null;
     this.app = createAppHandler({
       store: this.store,
+      audioStore: this.audioStore,
       config: parseEnvConfig(env),
       askVerifierOpts: env.__askVerifierOpts,
       now: this.now,
@@ -82,13 +87,19 @@ export class QueueKindlyVault {
         return Response.json({ ok: false, error: 'backup_unconfigured' }, { status: 503 });
       }
       const ts = this.now();
+      const pruned = this.app.domain.pruneExpired();
+      if (this.env.AUDIO_BUCKET && pruned.prunedAudioKeys.length > 0) {
+        for (const audioKey of pruned.prunedAudioKeys) {
+          await this.env.AUDIO_BUCKET.delete(audioKey);
+        }
+      }
       const snapshot = exportSnapshot(this.store, ts);
       const envelope = encryptSnapshot(snapshot, String(this.env.BACKUP_PASSPHRASE));
       const key = `backups/queuekindly-${new Date(ts).toISOString().replace(/[:.]/g, '-')}.enc.json`;
       await this.env.BACKUP_BUCKET.put(key, JSON.stringify(envelope), {
         httpMetadata: { contentType: 'application/json' },
       });
-      return Response.json({ ok: true, key });
+      return Response.json({ ok: true, key, prunedAudioCount: pruned.prunedAudioKeys.length });
     }
     return this.app.handleRequest(request);
   }

@@ -3,6 +3,7 @@
 // Secrets/passphrases are read strictly from environment variables or stdin, never argv.
 import fs from 'node:fs';
 import { openSqliteStore } from '../core/store-sqlite.mjs';
+import { createFsAudioStore } from '../core/audio-store.mjs';
 import { createDomain } from '../core/domain.mjs';
 import { decryptSnapshot, encryptSnapshot, exportSnapshot, importSnapshot } from '../core/crypto-utils.mjs';
 
@@ -23,7 +24,7 @@ function usage() {
       '  restore <backupSqlitePath> <destDbPath>',
       '  export-encrypted <dbPath> <destEncJson>',
       '  import-encrypted <srcEncJson> <destDbPath>',
-      '  prune <dbPath>',
+      '  prune <dbPath> [audioDir]',
     ].join('\n'),
   );
 }
@@ -141,12 +142,19 @@ switch (cmd) {
     break;
   }
   case 'prune': {
-    const [dbPath] = args;
+    const [dbPath, audioDir] = args;
     if (!dbPath) usage();
     const store = openSqliteStore(dbPath);
     try {
       const domain = createDomain(store);
-      console.log(JSON.stringify({ ok: true, pruned: domain.pruneExpired() }));
+      const pruned = domain.pruneExpired();
+      if (audioDir && pruned.prunedAudioKeys.length > 0) {
+        const audioStore = createFsAudioStore(audioDir);
+        for (const key of pruned.prunedAudioKeys) {
+          await audioStore.delete(key);
+        }
+      }
+      console.log(JSON.stringify({ ok: true, pruned }));
     } finally {
       store.close();
     }

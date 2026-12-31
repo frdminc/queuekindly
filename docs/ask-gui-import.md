@@ -1,32 +1,46 @@
 # ASK Developer Console GUI Import Steps
 
-## Canonical Interaction Model File
+## Canonical Interaction Model Files
 
-- **Use:** [`ask/interaction-model.json`](../ask/interaction-model.json) (includes `WhoAmIIntent`, `UrgentComposeIntent`, `DictateUrgentIntent`, `AMAZON.NavigateHomeIntent`, and terse `AMAZON.SearchQuery` carrier phrases for `"queue kindly"`).
+- **Phase 1 baseline (current ASK build #3, `AudioPlayer` OFF):** [`ask/interaction-model.json`](../ask/interaction-model.json) — 16 intents, 1 slot (`"queue kindly"`, `WhoAmIIntent`, `UrgentComposeIntent`, `DictateUrgentIntent`, `AMAZON.NavigateHomeIntent`, and terse `AMAZON.SearchQuery` carrier phrases).
+- **Phase 2 voice-memo playback (`AudioPlayer` ON, use only when approved):** [`ask/interaction-model-audioplayer.json`](../ask/interaction-model-audioplayer.json) — 18 intents, 1 slot (exact same model plus `AMAZON.PauseIntent` and `AMAZON.ResumeIntent`).
 - **Do NOT import:** root `interaction-model.json` (legacy v0.1 offline prototype fixture kept only for `prototype.test.mjs`).
 
-## Step-by-Step GUI Import (Existing Development Skill `"Queue Kindly"`)
+## Current Verified State (Build #3)
 
-Do **not** create another skill. Once the initial default model build finishes on the existing `"Queue Kindly"` skill (`English (US)`, `Custom`, `Provision your own`):
+- Existing Development skill `"Queue Kindly"` (`English (US)`, `Custom`, `Provision your own`).
+- `ask/interaction-model.json` saved (16 intents, 1 slot) and APL enabled/saved for **Hub Round** and **Landscape Small/Medium/Large**.
+- **Build #3 passed** with zero displayed errors/warnings.
+- `AudioPlayer`, testing, endpoint, Beta, and publication remain **off**.
 
-1. Open **Build → Interaction Model → JSON Editor**.
-2. Select all existing JSON and replace it with the exact contents of `ask/interaction-model.json` (or drag and drop the file onto the JSON Editor).
-3. Verify `"invocationName"` reads `"queue kindly"`.
-4. Click **Save Model**, then click **Build Model**.
-   - Confirm the build completes with zero errors (especially around `AMAZON.SearchQuery` carrier phrases: `"note says {note}"`, `"message is {note}"`, `"urgent note says {note}"`, `"urgent message is {note}"`, and `AMAZON.NavigateHomeIntent` having `"samples": []`).
-5. Open **Build → Interfaces**:
-   - Toggle **Alexa Presentation Language** **ON**.
-   - Enable standard Echo Show hub viewports (Hub Landscape Small/Medium/Large, Hub Round Small optional) so Echo Show testing supports `RenderDocument` and `EditText`.
-   - Click **Save Interfaces**, then click **Build Model** again.
-6. **Do NOT enable `AudioPlayer` yet** — Phase 1 covers the STT/TTS + APL text baseline; `AudioPlayer` requires adding `AMAZON.PauseIntent` / `AMAZON.ResumeIntent`, playback event handlers, and resolving the Amazon §11(e) + private voice-memo streaming inquiry first (see [policy-and-acceptance.md](policy-and-acceptance.md)).
-7. **STOP before these sections** until explicit approval and the staging HTTPS URL are ready:
-   - **Endpoint** (wait for approved staging HTTPS endpoint `/alexa` with CA-trusted TLS)
-   - **Account Linking** (wait for approved OAuth client credentials & redirect URIs)
-   - **Distribution / Availability / Beta Test** (wait for explicit approval before Beta invites)
-   - **Certification / Submission** (wait for Policy §11(e) reply and explicit approval)
+## Step-by-Step Next GUI Checklist (When Operator Approves Each Gate)
+
+Do **not** create another skill.
+
+### A. Optional Voice-Memo Playback Upgrade (When Staging & `AudioPlayer` Are Approved)
+1. Open **Build → Interfaces** and toggle **AudioPlayer** **ON**. Click **Save Interfaces**.
+2. Open **Build → Interaction Model → JSON Editor**, replace with [`ask/interaction-model-audioplayer.json`](../ask/interaction-model-audioplayer.json) (verify 18 intents including `AMAZON.PauseIntent` and `AMAZON.ResumeIntent`, `"invocationName": "queue kindly"`), click **Save Model**, then **Build Model**.
+
+### B. Endpoint & Account Linking (Requires Approved HTTPS:443 Staging URL & Secrets)
+3. Open **Build → Endpoint**: select **HTTPS**, enter `https://<approved-domain>/alexa`, select wildcard/CA-trusted cert option, and save.
+4. Open **Build → Account Linking**:
+   - Auth Code Grant
+   - Authorization URI: `https://<approved-domain>/oauth/authorize`
+   - Access Token URI: `https://<approved-domain>/oauth/token`
+   - Client ID & Client Secret matching `OAUTH_CLIENTS_JSON`
+   - Copy Amazon's exact redirect URIs into `OAUTH_CLIENTS_JSON` before testing.
+
+### C. Beta Testing Path (No Certification Required)
+5. Open **Distribution → Skill Preview**: fill required fields (summary, description, example phrases, `108x108` and `512x512` icons, **Privacy Policy URL** `https://<approved-domain>/privacy`, **Terms of Use URL** `https://<approved-domain>/terms`). Both pages are served directly by QueueKindly.
+6. Run **Certification → Validation** and resolve any blocking validation items.
+7. Enable **Distribution → Availability → Beta Test** (90-day cycle max, up to 500 testers). **Note:** Amazon no longer emails testers automatically — manually share the Beta invite link with each invited adult household account.
+
+### D. Formal Publication (Separate Hold — Do NOT Start Without Explicit Approval)
+8. **Certification → Submission** after Validation (choose *certify and publish now* or *certify now and publish later*; a later publish date triggers another review).
 
 ## Notes on Real-Device Testing
 
 - Development stage testing reaches only Echo devices registered to and switched to the developer Amazon account.
-- Testing *both* adult Amazon Household accounts (with *"Alexa, switch accounts"*) requires Beta Testing invites for both emails once approved (90-day maximum cycle, full OAuth Account Linking supported).
+- Testing *both* adult Amazon Household accounts (with *"Alexa, switch accounts"*) requires Beta Testing invites for both accounts once approved (90-day maximum cycle, full OAuth Account Linking supported).
+- Beta/Validation passage does **not** prove raw Echo mic capture, Silk `getUserMedia`, or automatic deferred playback support.
 - If any background speech falsely triggers voice `Deliver`, enable `requireTouchConfirm` for that account so Echo Show requires a physical tap on `Deliver`.

@@ -2,6 +2,12 @@
 // Core transactional domain logic for QueueKindly (Node.js + Cloudflare DO portable).
 import { randomUUID } from 'node:crypto';
 import {
+  MAX_AUDIO_DURATION_MS,
+  MIN_AUDIO_DURATION_MS,
+  SUPPORTED_AUDIO_MIMES,
+  validateAudioKey,
+} from './audio-store.mjs';
+import {
   generateToken,
   hashPassword,
   pkceS256,
@@ -46,6 +52,55 @@ export function validateMessageText(input) {
   if (!trimmed || trimmed.length > MAX_MESSAGE_LEN) return null;
   if (/[\x00-\x1f\x7f]/u.test(trimmed)) return null;
   return trimmed;
+}
+
+/**
+ * Validate an optional caption on a voice memo (empty string allowed).
+ * @param {unknown} input
+ * @returns {string}
+ */
+export function validateOptionalCaption(input) {
+  if (input === null || input === undefined || String(input).trim() === '') return '';
+  const clean = validateMessageText(input);
+  if (!clean) {
+    throw new DomainError('invalid_text', 'Caption must be 1-500 characters without control characters.');
+  }
+  return clean;
+}
+
+/**
+ * Validate an optional transcript on a voice memo (1..2000 chars, no ASCII control chars).
+ * @param {unknown} input
+ * @returns {string | null}
+ */
+export function validateOptionalTranscript(input) {
+  if (input === null || input === undefined) return null;
+  if (typeof input !== 'string') {
+    throw new DomainError('invalid_transcript', 'Transcript must be a string.');
+  }
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 2000 || /[\x00-\x1f\x7f]/u.test(trimmed)) {
+    throw new DomainError('invalid_transcript', 'Transcript must be 1-2000 characters without control characters.');
+  }
+  return trimmed;
+}
+
+/**
+ * Validate an optional audio duration in milliseconds.
+ * @param {unknown} input
+ * @returns {number | null}
+ */
+export function validateOptionalDurationMs(input) {
+  if (input === null || input === undefined || input === '') return null;
+  const n = Number(input);
+  if (!Number.isInteger(n) || n < MIN_AUDIO_DURATION_MS || n > MAX_AUDIO_DURATION_MS) {
+    throw new DomainError(
+      'invalid_duration',
+      `Audio duration must be an integer between ${MIN_AUDIO_DURATION_MS} and ${MAX_AUDIO_DURATION_MS} ms.`,
+    );
+  }
+  return n;
 }
 
 /**
@@ -623,6 +678,14 @@ export function createDomain(store, opts = {}) {
         recipientId: row.recipient_id,
         recipientLabel: labelForContact(principalId, row.recipient_id),
         text: row.text,
+        kind: row.kind ?? 'text',
+        audioKey: row.audio_key ?? null,
+        audioMime: row.audio_mime ?? null,
+        audioDurationMs:
+          row.audio_duration_ms === null || row.audio_duration_ms === undefined
+            ? null
+            : Number(row.audio_duration_ms),
+        transcript: row.transcript ?? null,
         urgent: row.urgent === 1,
         mode: row.mode,
         sessionId: row.session_id ?? null,
@@ -635,11 +698,55 @@ export function createDomain(store, opts = {}) {
     /**
      * Save or revise a draft and open a fresh 30-second confirmation window.
      * @param {string} principalId
-     * @param {{ text: string, recipientId?: string | null, urgent?: boolean, mode: 'voice' | 'touch' | 'web', sessionId?: string | null }} input
+     * @param {{
+     *   text?: string,
+     *   kind?: 'text' | 'voice_memo',
+     *   audioKey?: string | null,
+     *   audioMime?: string | null,
+     *   audioDurationMs?: number | null,
+     *   transcript?: string | null,
+     *   recipientId?: string | null,
+     *   urgent?: boolean,
+     *   mode: 'voice' | 'touch' | 'web',
+     *   sessionId?: string | null,
+     * }} input
      */
     saveDraft(principalId, input) {
-      const body = validateMessageText(input.text);
-      if (!body) throw new DomainError('invalid_text', 'Note must be 1-500 characters without control characters.');
+      const kind = input.kind ?? 'text';
+      if (kind !== 'text' && kind !== 'voice_memo') {
+        throw new DomainError('invalid_kind', 'Draft kind must be text or voice_memo.');
+      }
+      /** @type {string} */
+      let body = '';
+      /** @type {string | null} */
+      let audioKey = null;
+      /** @type {string | null} */
+      let audioMime = null;
+      /** @type {number | null} */
+      let audioDurationMs = null;
+      /** @type {string | null} */
+      let transcript = null;
+
+      if (kind === 'text') {
+        const clean = validateMessageText(input.text);
+        if (!clean) {
+          throw new DomainError('invalid_text', 'Note must be 1-500 characters without control characters.');
+        }
+        body = clean;
+      } else {
+        if (!validateAudioKey(input.audioKey) || !String(input.audioKey).startsWith(`audio/${principalId}/`)) {
+          throw new DomainError('invalid_audio_key', 'Audio key is invalid or not owned by sender.', 403);
+        }
+        if (typeof input.audioMime !== 'string' || !SUPPORTED_AUDIO_MIMES.includes(input.audioMime)) {
+          throw new DomainError('unsupported_audio_mime', 'Unsupported audio MIME type.', 415);
+        }
+        audioKey = String(input.audioKey);
+        audioMime = input.audioMime;
+        body = validateOptionalCaption(input.text);
+        audioDurationMs = validateOptionalDurationMs(input.audioDurationMs);
+        transcript = validateOptionalTranscript(input.transcript);
+      }
+
       const ts = now();
       return store.transaction(() => {
         const sender = getPrincipalRow(principalId);
@@ -661,13 +768,18 @@ export function createDomain(store, opts = {}) {
         const nonce = generateToken(16);
         const confirmedUntil = ts + CONFIRMATION_TTL_MS;
         store.run(
-          `INSERT INTO drafts (principal_id, id, revision, recipient_id, text, urgent, mode, session_id, nonce, confirmed_until, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO drafts (principal_id, id, revision, recipient_id, text, kind, audio_key, audio_mime, audio_duration_ms, transcript, urgent, mode, session_id, nonce, confirmed_until, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(principal_id) DO UPDATE SET
              id = excluded.id,
              revision = excluded.revision,
              recipient_id = excluded.recipient_id,
              text = excluded.text,
+             kind = excluded.kind,
+             audio_key = excluded.audio_key,
+             audio_mime = excluded.audio_mime,
+             audio_duration_ms = excluded.audio_duration_ms,
+             transcript = excluded.transcript,
              urgent = excluded.urgent,
              mode = excluded.mode,
              session_id = excluded.session_id,
@@ -680,6 +792,11 @@ export function createDomain(store, opts = {}) {
             revision,
             recipientId,
             body,
+            kind,
+            audioKey,
+            audioMime,
+            audioDurationMs,
+            transcript,
             urgent ? 1 : 0,
             input.mode,
             input.sessionId ?? null,
@@ -702,6 +819,14 @@ export function createDomain(store, opts = {}) {
       if (!existing) return null;
       return this.saveDraft(principalId, {
         text: existing.text,
+        kind: existing.kind ?? 'text',
+        audioKey: existing.audio_key ?? null,
+        audioMime: existing.audio_mime ?? null,
+        audioDurationMs:
+          existing.audio_duration_ms === null || existing.audio_duration_ms === undefined
+            ? null
+            : Number(existing.audio_duration_ms),
+        transcript: existing.transcript ?? null,
         recipientId: existing.recipient_id,
         urgent: existing.urgent === 1,
         mode: input.mode,
@@ -804,9 +929,21 @@ export function createDomain(store, opts = {}) {
 
         const messageId = randomUUID();
         store.run(
-          `INSERT INTO messages (id, from_id, to_id, text, urgent, queued_at, offered_at, acknowledged_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
-          [messageId, principalId, draft.recipient_id, draft.text, draft.urgent, ts],
+          `INSERT INTO messages (id, from_id, to_id, text, kind, audio_key, audio_mime, audio_duration_ms, transcript, urgent, queued_at, offered_at, acknowledged_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
+          [
+            messageId,
+            principalId,
+            draft.recipient_id,
+            draft.text,
+            draft.kind ?? 'text',
+            draft.audio_key ?? null,
+            draft.audio_mime ?? null,
+            draft.audio_duration_ms ?? null,
+            draft.transcript ?? null,
+            draft.urgent,
+            ts,
+          ],
         );
         store.run(`DELETE FROM drafts WHERE principal_id = ?`, [principalId]);
         const indicator = reconcileIndicator(draft.recipient_id, ts);
@@ -814,6 +951,7 @@ export function createDomain(store, opts = {}) {
           status: 'sent',
           messageId,
           recipientId: draft.recipient_id,
+          kind: draft.kind ?? 'text',
           urgent: draft.urgent === 1,
           indicator,
         };
@@ -875,6 +1013,73 @@ export function createDomain(store, opts = {}) {
           offeredAt: m.offered_at === null ? null : Number(m.offered_at),
           acknowledgedAt: Number(m.acknowledged_at),
         }));
+    },
+
+    /** @param {string} principalId @param {string} messageId */
+    getMessageForPrincipal(principalId, messageId) {
+      if (!messageId) return null;
+      const m = store.get(
+        `SELECT * FROM messages WHERE id = ? AND (to_id = ? OR from_id = ?)`,
+        [messageId, principalId, principalId],
+      );
+      if (!m) return null;
+      return {
+        id: m.id,
+        fromId: m.from_id,
+        fromLabel: labelForContact(principalId, m.from_id),
+        toId: m.to_id,
+        toLabel: labelForContact(principalId, m.to_id),
+        direction: m.to_id === principalId ? 'received' : 'sent',
+        text: m.text,
+        kind: m.kind ?? 'text',
+        audioKey: m.audio_key ?? null,
+        audioMime: m.audio_mime ?? null,
+        audioDurationMs:
+          m.audio_duration_ms === null || m.audio_duration_ms === undefined
+            ? null
+            : Number(m.audio_duration_ms),
+        transcript: m.transcript ?? null,
+        urgent: m.urgent === 1,
+        queuedAt: Number(m.queued_at),
+        offeredAt: m.offered_at === null ? null : Number(m.offered_at),
+        acknowledgedAt: m.acknowledged_at === null ? null : Number(m.acknowledged_at),
+      };
+    },
+
+    /**
+     * Lookup recipient + audio metadata strictly for server-side HMAC capability verification.
+     * @param {string} messageId
+     */
+    getRecipientMessageById(messageId) {
+      if (!messageId) return null;
+      const m = store.get(`SELECT * FROM messages WHERE id = ?`, [messageId]);
+      if (!m) return null;
+      return {
+        id: m.id,
+        fromId: m.from_id,
+        toId: m.to_id,
+        kind: m.kind ?? 'text',
+        audioKey: m.audio_key ?? null,
+        audioMime: m.audio_mime ?? null,
+        audioDurationMs:
+          m.audio_duration_ms === null || m.audio_duration_ms === undefined
+            ? null
+            : Number(m.audio_duration_ms),
+        acknowledgedAt: m.acknowledged_at === null ? null : Number(m.acknowledged_at),
+      };
+    },
+
+    /** @param {string} audioKey */
+    isAudioKeyReferenced(audioKey) {
+      if (!audioKey) return false;
+      const row = store.get(
+        `SELECT 1 AS ok FROM messages WHERE audio_key = ?
+         UNION ALL
+         SELECT 1 AS ok FROM drafts WHERE audio_key = ?
+         LIMIT 1`,
+        [audioKey, audioKey],
+      );
+      return Boolean(row);
     },
 
     /** @param {string} principalId */
@@ -1084,6 +1289,13 @@ export function createDomain(store, opts = {}) {
         const oauthTokens = store.run(`DELETE FROM oauth_tokens WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)`, [ts, ts - 86_400_000]).changes;
         const sessions = store.run(`DELETE FROM web_sessions WHERE expires_at < ?`, [ts]).changes;
         const urgentEvents = store.run(`DELETE FROM urgent_events WHERE created_at < ?`, [ts - URGENT_WINDOW_MS]).changes;
+        const prunedAudioRows = store.all(
+          `SELECT DISTINCT audio_key FROM messages WHERE acknowledged_at IS NOT NULL AND acknowledged_at < ? AND audio_key IS NOT NULL`,
+          [ackCutoff],
+        );
+        const prunedAudioKeys = prunedAudioRows
+          .map((r) => r.audio_key)
+          .filter((k) => typeof k === 'string' && k.length > 0);
         const ackMessages = store.run(
           `DELETE FROM messages WHERE acknowledged_at IS NOT NULL AND acknowledged_at < ?`,
           [ackCutoff],
@@ -1092,7 +1304,7 @@ export function createDomain(store, opts = {}) {
           `DELETE FROM indicator_outbox WHERE status IN ('delivered', 'superseded', 'failed') AND completed_at IS NOT NULL AND completed_at < ?`,
           [ts - 7 * 86_400_000],
         ).changes;
-        return { receipts, oauthCodes, oauthTokens, sessions, urgentEvents, ackMessages, outbox };
+        return { receipts, oauthCodes, oauthTokens, sessions, urgentEvents, ackMessages, outbox, prunedAudioKeys };
       });
     },
 
@@ -1118,6 +1330,11 @@ export function createDomain(store, opts = {}) {
               recipientId: draft.recipientId,
               recipientLabel: draft.recipientLabel,
               text: draft.text,
+              kind: draft.kind,
+              audioKey: draft.audioKey,
+              audioMime: draft.audioMime,
+              audioDurationMs: draft.audioDurationMs,
+              transcript: draft.transcript,
               urgent: draft.urgent,
               updatedAt: draft.updatedAt,
             }

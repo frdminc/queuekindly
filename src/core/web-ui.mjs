@@ -114,6 +114,9 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   margin-bottom: 10px;
 }
 .note-body { margin: 8px 0; white-space: pre-wrap; word-break: break-word; font-size: 1.05rem; }
+audio { width: 100%; margin: 8px 0; }
+.voice-box { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.file-input { display: block; width: 100%; margin: 8px 0; color: var(--muted); }
 .checkbox-row { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
 .checkbox-row input[type="checkbox"] { width: 24px; height: 24px; }
 details summary { cursor: pointer; font-weight: 700; padding: 6px 0; }
@@ -134,11 +137,40 @@ export const APP_JS = `
   var csrf = meta ? meta.getAttribute('content') : '';
   var statusEl = document.getElementById('status');
   var currentDraft = null;
+  var recorder = null;
+  var recordChunks = [];
+  var recordStartedAt = 0;
+  var pendingAudioBlob = null;
+  var pendingAudioDurationMs = 0;
+  var previewObjectUrl = null;
 
   function setStatus(msg) {
     if (!statusEl) return;
     statusEl.textContent = msg || '';
     statusEl.classList.toggle('hidden', !msg);
+  }
+
+  function clearPreviewUrl() {
+    if (previewObjectUrl) {
+      URL.revokeObjectURL(previewObjectUrl);
+      previewObjectUrl = null;
+    }
+  }
+
+  function chooseMimeType() {
+    if (!window.MediaRecorder || !window.MediaRecorder.isTypeSupported) return '';
+    var prefs = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg'];
+    for (var i = 0; i < prefs.length; i++) {
+      if (window.MediaRecorder.isTypeSupported(prefs[i])) return prefs[i];
+    }
+    return '';
+  }
+
+  function renderFormatBadge(container, echoPlayable) {
+    var fb = document.createElement('span');
+    fb.className = echoPlayable ? 'badge badge-ok' : 'badge';
+    fb.textContent = echoPlayable ? 'Echo & Web' : 'Web playback';
+    container.appendChild(fb);
   }
 
   function api(method, path, body, extraHeaders) {
@@ -195,16 +227,33 @@ export const APP_JS = `
     currentDraft = data.draft;
     var reviewBox = document.getElementById('review-box');
     var composeBox = document.getElementById('compose-box');
+    var reviewAudio = document.getElementById('review-audio');
+    var reviewFormat = document.getElementById('review-format');
+    var editBtn = document.getElementById('edit-btn');
     if (currentDraft && currentDraft.confirmedUntil > Date.now()) {
-      document.getElementById('review-recipient').textContent = 'To ' + currentDraft.recipientLabel + (currentDraft.urgent ? ' (URGENT)' : '');
-      document.getElementById('review-text').textContent = currentDraft.text;
+      var labelPrefix = currentDraft.kind === 'voice_memo' ? 'Voice memo to ' : 'To ';
+      document.getElementById('review-recipient').textContent = labelPrefix + currentDraft.recipientLabel + (currentDraft.urgent ? ' (URGENT)' : '');
+      document.getElementById('review-text').textContent = currentDraft.text || (currentDraft.kind === 'voice_memo' ? '(No caption)' : '');
+      clearEl(reviewFormat);
+      if (currentDraft.kind === 'voice_memo') {
+        renderFormatBadge(reviewFormat, Boolean(currentDraft.echoPlayable));
+        reviewAudio.src = '/api/drafts/audio?rev=' + encodeURIComponent(String(currentDraft.revision));
+        reviewAudio.classList.remove('hidden');
+        editBtn.classList.add('hidden');
+      } else {
+        reviewAudio.removeAttribute('src');
+        reviewAudio.classList.add('hidden');
+        editBtn.classList.remove('hidden');
+      }
       reviewBox.classList.remove('hidden');
       composeBox.classList.add('hidden');
     } else {
-      if (currentDraft && !document.getElementById('note-text').value) {
+      if (currentDraft && currentDraft.kind !== 'voice_memo' && !document.getElementById('note-text').value) {
         document.getElementById('note-text').value = currentDraft.text;
         document.getElementById('note-urgent').checked = Boolean(currentDraft.urgent);
       }
+      reviewAudio.removeAttribute('src');
+      reviewAudio.classList.add('hidden');
       reviewBox.classList.add('hidden');
       composeBox.classList.remove('hidden');
     }
@@ -232,16 +281,28 @@ export const APP_JS = `
           ub.textContent = 'Urgent';
           head.appendChild(ub);
         }
+        if (m.kind === 'voice_memo') {
+          renderFormatBadge(head, Boolean(m.echoPlayable));
+        }
         var when = document.createElement('span');
         when.className = 'meta';
         when.textContent = fmtTime(m.queuedAt);
         head.appendChild(when);
         item.appendChild(head);
 
-        var body = document.createElement('div');
-        body.className = 'note-body';
-        body.textContent = m.text;
-        item.appendChild(body);
+        if (m.kind === 'voice_memo') {
+          var player = document.createElement('audio');
+          player.controls = true;
+          player.preload = 'none';
+          player.src = '/api/messages/' + encodeURIComponent(m.id) + '/audio';
+          item.appendChild(player);
+        }
+        if (m.transcript || m.text) {
+          var body = document.createElement('div');
+          body.className = 'note-body';
+          body.textContent = m.transcript || m.text;
+          item.appendChild(body);
+        }
 
         var ackBtn = document.createElement('button');
         ackBtn.type = 'button';
@@ -270,13 +331,28 @@ export const APP_JS = `
         var row = document.createElement('div');
         row.className = 'note-item';
         var title = document.createElement('div');
-        title.className = 'meta';
-        title.textContent = (m.direction === 'received' ? 'From ' + m.fromLabel : 'To ' + m.toLabel) + ' · ' + fmtTime(m.acknowledgedAt);
-        var txt = document.createElement('div');
-        txt.className = 'note-body';
-        txt.textContent = m.text;
+        title.className = 'row';
+        var who = document.createElement('span');
+        who.className = 'meta';
+        who.textContent = (m.direction === 'received' ? 'From ' + m.fromLabel : 'To ' + m.toLabel) + ' · ' + fmtTime(m.acknowledgedAt);
+        title.appendChild(who);
+        if (m.kind === 'voice_memo') {
+          renderFormatBadge(title, Boolean(m.echoPlayable));
+        }
         row.appendChild(title);
-        row.appendChild(txt);
+        if (m.kind === 'voice_memo') {
+          var hp = document.createElement('audio');
+          hp.controls = true;
+          hp.preload = 'none';
+          hp.src = '/api/messages/' + encodeURIComponent(m.id) + '/audio';
+          row.appendChild(hp);
+        }
+        if (m.transcript || m.text) {
+          var txt = document.createElement('div');
+          txt.className = 'note-body';
+          txt.textContent = m.transcript || m.text;
+          row.appendChild(txt);
+        }
         histEl.appendChild(row);
       });
     }
@@ -348,6 +424,117 @@ export const APP_JS = `
       .catch(function (err) { setStatus(err.message); });
   });
 
+  var recordBtn = document.getElementById('record-btn');
+  var stopBtn = document.getElementById('stop-btn');
+  var voiceFile = document.getElementById('voice-file');
+  var voiceReviewBtn = document.getElementById('voice-review-btn');
+  var voicePreview = document.getElementById('voice-preview');
+  var voiceSupport = document.getElementById('voice-support');
+
+  var canRecord = Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+  if (!canRecord) {
+    recordBtn.disabled = true;
+    voiceSupport.textContent = 'Direct browser recording is unavailable on this device (for example, Echo Show Silk is unverified). You can attach an MP3 or M4A file or type a text note above.';
+  } else {
+    voiceSupport.textContent = 'Tap Record to capture a short clip (up to 2 MB). Nothing sends until you press Review voice memo and then Deliver.';
+  }
+
+  recordBtn.addEventListener('click', function () {
+    if (!canRecord) return;
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      recordChunks = [];
+      pendingAudioBlob = null;
+      pendingAudioDurationMs = 0;
+      clearPreviewUrl();
+      var mime = chooseMimeType();
+      recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      recordStartedAt = Date.now();
+      recorder.addEventListener('dataavailable', function (ev) {
+        if (ev.data && ev.data.size > 0) recordChunks.push(ev.data);
+      });
+      recorder.addEventListener('stop', function () {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        var rawType = recorder.mimeType || mime || 'audio/webm';
+        pendingAudioBlob = new Blob(recordChunks, { type: rawType });
+        pendingAudioDurationMs = Math.max(200, Math.min(120000, Date.now() - recordStartedAt));
+        previewObjectUrl = URL.createObjectURL(pendingAudioBlob);
+        voicePreview.src = previewObjectUrl;
+        voicePreview.classList.remove('hidden');
+        voiceReviewBtn.disabled = false;
+        recordBtn.classList.remove('hidden');
+        stopBtn.classList.add('hidden');
+        setStatus('Voice clip captured. Tap Review voice memo before delivering.');
+      });
+      recorder.start();
+      recordBtn.classList.add('hidden');
+      stopBtn.classList.remove('hidden');
+      voiceReviewBtn.disabled = true;
+      setStatus('Recording voice memo...');
+    }).catch(function () {
+      setStatus('Microphone unavailable. Attach an MP3/M4A file or type a note above.');
+    });
+  });
+
+  stopBtn.addEventListener('click', function () {
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+  });
+
+  voiceFile.addEventListener('change', function () {
+    var f = voiceFile.files && voiceFile.files[0];
+    if (!f) {
+      pendingAudioBlob = null;
+      voiceReviewBtn.disabled = true;
+      return;
+    }
+    clearPreviewUrl();
+    pendingAudioBlob = f;
+    pendingAudioDurationMs = 0;
+    previewObjectUrl = URL.createObjectURL(f);
+    voicePreview.src = previewObjectUrl;
+    voicePreview.classList.remove('hidden');
+    voiceReviewBtn.disabled = false;
+    setStatus('Audio file selected. Tap Review voice memo before delivering.');
+  });
+
+  voiceReviewBtn.addEventListener('click', function () {
+    if (!pendingAudioBlob) return;
+    var headers = {
+      'X-CSRF-Token': csrf,
+      'X-QK-Recipient-Id': document.getElementById('recipient').value,
+      'X-QK-Urgent': document.getElementById('note-urgent').checked ? '1' : '0',
+      'X-QK-Caption': encodeURIComponent(document.getElementById('voice-caption').value || ''),
+      'Content-Type': 'application/octet-stream'
+    };
+    if (pendingAudioDurationMs >= 200) {
+      headers['X-QK-Duration-Ms'] = String(pendingAudioDurationMs);
+    }
+    voiceReviewBtn.disabled = true;
+    fetch('/api/drafts/voice-memo', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: headers,
+      body: pendingAudioBlob
+    }).then(function (res) {
+      return res.json().then(function (data) {
+        if (!res.ok) throw new Error(data.error || ('Upload failed: ' + res.status));
+        return data;
+      });
+    }).then(function () {
+      pendingAudioBlob = null;
+      pendingAudioDurationMs = 0;
+      clearPreviewUrl();
+      voiceFile.value = '';
+      document.getElementById('voice-caption').value = '';
+      voicePreview.removeAttribute('src');
+      voicePreview.classList.add('hidden');
+      setStatus('Listen to your draft, then press Deliver.');
+      return refresh();
+    }).catch(function (err) {
+      voiceReviewBtn.disabled = false;
+      setStatus(err.message);
+    });
+  });
+
   document.getElementById('refresh-btn').addEventListener('click', refresh);
   refresh();
 })();
@@ -376,7 +563,11 @@ function pageShell(opts) {
     ${opts.body}
     <footer>
       <p>If it can wait, queue it. Not an emergency or medical service.</p>
-      <p><a href="${escapeXml(opts.sourceUrl)}">Corresponding Source (AGPL-3.0-or-later)</a></p>
+      <p>
+        <a href="/privacy">Privacy</a> ·
+        <a href="/terms">Terms</a> ·
+        <a href="${escapeXml(opts.sourceUrl)}">Corresponding Source (AGPL-3.0-or-later)</a>
+      </p>
     </footer>
   </main>
   ${scriptTag}
@@ -452,6 +643,62 @@ export function renderOAuthConsentPage(opts) {
 }
 
 /**
+ * Public Privacy Policy page (ASK Distribution / Validation prerequisite).
+ * @param {{ displayName: string, sourceUrl: string }} opts
+ */
+export function renderPrivacyPage(opts) {
+  return pageShell({
+    title: `Privacy Policy — ${opts.displayName}`,
+    sourceUrl: opts.sourceUrl,
+    body: `
+      <header class="topbar">
+        <h1>${escapeXml(opts.displayName)} — Privacy Policy</h1>
+      </header>
+      <section class="card">
+        <h2>Private, invite-only messaging</h2>
+        <p>${escapeXml(opts.displayName)} is an open-source, invite-only asynchronous household communication service. There is no public directory, public feed, advertising, or third-party tracking.</p>
+        <h2>What we store</h2>
+        <p>Account handle, display name, salted password hash, linked contacts, queued and acknowledged text notes, optional uploaded voice-memo audio files (up to 2 MB), optional captions/transcripts, and notification preferences (Focus Mode, urgent opt-in, touch-only confirmation).</p>
+        <h2>Passwords, tokens &amp; indicators</h2>
+        <p>Passwords are stored with salted <code>scrypt</code>. Session cookies and OAuth tokens are stored only as SHA-256 hashes. Optional lamp indicators receive desired state only (<code>off</code>, <code>yellow</code>, or <code>urgent</code>) — never message content, voice audio, or sender names.</p>
+        <h2>Retention, export &amp; deletion</h2>
+        <p>Unacknowledged messages are kept until you explicitly mark them heard. Acknowledged notes and associated audio blobs are pruned after the configured retention window (default 90 days). You can export your data anytime at <code>/api/export</code> or ask the household operator to revoke account linking and delete your account and audio files.</p>
+        <h2>Not an emergency service</h2>
+        <p>${escapeXml(opts.displayName)} is not a medical device or emergency service. Do not rely on it for urgent safety communications.</p>
+        <p><a class="btn secondary" href="/login">Back to sign in</a></p>
+      </section>
+    `,
+  });
+}
+
+/**
+ * Public Terms of Use page (ASK Distribution / Validation prerequisite).
+ * @param {{ displayName: string, sourceUrl: string }} opts
+ */
+export function renderTermsPage(opts) {
+  return pageShell({
+    title: `Terms of Use — ${opts.displayName}`,
+    sourceUrl: opts.sourceUrl,
+    body: `
+      <header class="topbar">
+        <h1>${escapeXml(opts.displayName)} — Terms of Use</h1>
+      </header>
+      <section class="card">
+        <h2>Invite-only household use</h2>
+        <p>Access requires an explicit invitation and mutually linked contacts. Only send notes or voice memos to people who have agreed to receive them.</p>
+        <h2>Not for emergencies</h2>
+        <p>${escapeXml(opts.displayName)} delays delivery and minimizes interruptions by design. It is not an emergency, medical, or alarm service.</p>
+        <h2>User content &amp; safety</h2>
+        <p>You are responsible for the text notes and voice memos you send. Recipients may disable urgent alerts, require touch confirmation, enable Focus Mode, revoke Alexa Account Linking, or ask the operator to block contacts and delete data.</p>
+        <h2>Open-source license</h2>
+        <p>The software is provided AS IS under the GNU Affero General Public License v3.0 or later (<code>AGPL-3.0-or-later</code>). See the Corresponding Source link below.</p>
+        <p><a class="btn secondary" href="/login">Back to sign in</a></p>
+      </section>
+    `,
+  });
+}
+
+/**
  * Send-first responsive inbox page (optimized for Echo Show Silk & mobile touch).
  * @param {{ displayName: string, principalDisplayName: string, csrfToken: string, sourceUrl: string }} opts
  */
@@ -494,9 +741,29 @@ export function renderAppPage(opts) {
             </div>
             <button type="submit">Review</button>
           </form>
+          <div class="voice-box">
+            <h2>Or send a voice memo</h2>
+            <p id="voice-support" class="meta"></p>
+            <div class="row">
+              <button id="record-btn" type="button">Record voice memo</button>
+              <button id="stop-btn" type="button" class="danger hidden">Stop recording</button>
+            </div>
+            <label for="voice-file" style="margin-top:12px">Attach audio (.mp3, .m4a, .webm, .ogg, .wav — up to 2 MB)</label>
+            <input id="voice-file" class="file-input" type="file" accept="audio/mpeg,audio/mp4,audio/webm,audio/ogg,audio/wav,.mp3,.m4a,.webm,.ogg,.wav">
+            <label for="voice-caption" style="margin-top:8px">Optional short caption</label>
+            <input id="voice-caption" type="text" maxlength="500" placeholder="Optional caption for silent reading">
+            <audio id="voice-preview" controls preload="metadata" class="hidden"></audio>
+            <div style="margin-top:10px">
+              <button id="voice-review-btn" type="button" disabled>Review voice memo</button>
+            </div>
+          </div>
         </div>
         <div id="review-box" class="hidden">
-          <p><strong id="review-recipient"></strong></p>
+          <div class="row">
+            <strong id="review-recipient"></strong>
+            <span id="review-format"></span>
+          </div>
+          <audio id="review-audio" controls preload="metadata" class="hidden"></audio>
           <div id="review-text" class="note-item note-body"></div>
           <div class="row">
             <button id="deliver-btn" type="button" class="ok">Deliver</button>

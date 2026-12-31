@@ -5,6 +5,7 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createHmac,
   randomBytes,
   scryptSync,
   timingSafeEqual,
@@ -16,6 +17,8 @@ const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const BACKUP_FORMAT = 'queuekindly-backup-v1';
 const BACKUP_AAD = Buffer.from(BACKUP_FORMAT, 'utf8');
+export const AUDIO_URL_TTL_SEC = 300;
+export const MAX_AUDIO_URL_TTL_SEC = 3600;
 
 /**
  * Generate a URL-safe opaque token.
@@ -225,6 +228,40 @@ export function decryptSnapshot(envelope, passphrase) {
   decipher.setAuthTag(tag);
   const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   return JSON.parse(plaintext.toString('utf8'));
+}
+
+/**
+ * Sign a short-lived capability token for AudioPlayer HTTPS:443 voice-memo streaming.
+ * @param {{ messageId: string, principalId: string, audioKey: string, expiresAtSec: number, secret: string }} input
+ */
+export function signAudioAccess(input) {
+  if (typeof input.secret !== 'string' || input.secret.length < 16) {
+    throw new Error('Audio signing secret must be at least 16 characters');
+  }
+  const payload = `queuekindly-audio-v1\n${input.messageId}\n${input.principalId}\n${input.audioKey}\n${input.expiresAtSec}`;
+  return createHmac('sha256', input.secret).update(payload, 'utf8').digest('base64url');
+}
+
+/**
+ * Verify a short-lived HMAC capability signature for voice-memo playback (fail closed).
+ * @param {{ messageId: string, principalId: string, audioKey: string, expiresAtSec: number, sig: string | null | undefined, secret: string | null | undefined, nowMs?: number }} input
+ */
+export function verifyAudioAccess(input) {
+  if (typeof input.secret !== 'string' || input.secret.length < 16) return false;
+  if (!Number.isInteger(input.expiresAtSec)) return false;
+  if (typeof input.sig !== 'string' || !input.sig) return false;
+  const nowSec = Math.floor((input.nowMs ?? Date.now()) / 1000);
+  if (input.expiresAtSec < nowSec || input.expiresAtSec > nowSec + MAX_AUDIO_URL_TTL_SEC) {
+    return false;
+  }
+  const expected = signAudioAccess({
+    messageId: input.messageId,
+    principalId: input.principalId,
+    audioKey: input.audioKey,
+    expiresAtSec: input.expiresAtSec,
+    secret: input.secret,
+  });
+  return timingSafeEqualStr(input.sig, expected);
 }
 
 /**

@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openSqliteStore } from '../core/store-sqlite.mjs';
+import { createFsAudioStore, MAX_AUDIO_BYTES } from '../core/audio-store.mjs';
 import { createAppHandler, MAX_BODY_BYTES } from '../core/router.mjs';
 import { createMockAdapter, createVoiceMonkeyAdapter, createWebhookAdapter, processIndicatorOutbox } from '../core/indicator.mjs';
 
@@ -11,6 +12,10 @@ import { createMockAdapter, createVoiceMonkeyAdapter, createWebhookAdapter, proc
  * Create a Node.js HTTP server wrapping the portable Fetch router.
  * @param {{
  *   dbPath: string,
+ *   audioDir?: string,
+ *   audioStore?: import('../core/audio-store.mjs').AudioStore | null,
+ *   audioSigningSecret?: string,
+ *   publicOrigin?: string,
  *   host?: string,
  *   port?: number,
  *   displayName?: string,
@@ -27,6 +32,14 @@ import { createMockAdapter, createVoiceMonkeyAdapter, createWebhookAdapter, proc
  */
 export function createNodeServer(opts) {
   const store = openSqliteStore(opts.dbPath);
+  const audioStore =
+    opts.audioStore !== undefined
+      ? opts.audioStore
+      : opts.audioDir
+        ? createFsAudioStore(opts.audioDir)
+        : opts.dbPath !== ':memory:'
+          ? createFsAudioStore(path.join(path.dirname(path.resolve(opts.dbPath)), 'audio'))
+          : null;
   const now = opts.now ?? (() => Date.now());
   const logFn = opts.logFn ?? ((entry) => console.log(JSON.stringify(entry)));
   const adapters = opts.indicatorAdapters ?? {
@@ -49,11 +62,14 @@ export function createNodeServer(opts) {
 
   const app = createAppHandler({
     store,
+    audioStore,
     config: {
       displayName: opts.displayName,
       allowedSkillIds: opts.allowedSkillIds ?? [],
       oauthClients: opts.oauthClients ?? [],
       cookieSecure: opts.cookieSecure !== false,
+      audioSigningSecret: opts.audioSigningSecret ?? '',
+      publicOrigin: opts.publicOrigin ?? '',
     },
     askVerifierOpts: opts.askVerifierOpts,
     now,
@@ -66,6 +82,8 @@ export function createNodeServer(opts) {
     const start = Date.now();
     const rawUrl = req.url || '/';
     const safePath = rawUrl.split('?')[0];
+    const maxBytes =
+      req.method === 'POST' && safePath === '/api/drafts/voice-memo' ? MAX_AUDIO_BYTES : MAX_BODY_BYTES;
     try {
       /** @type {Buffer[]} */
       const chunks = [];
@@ -73,7 +91,7 @@ export function createNodeServer(opts) {
       for await (const chunk of req) {
         const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += b.byteLength;
-        if (total > MAX_BODY_BYTES) {
+        if (total > maxBytes) {
           res.writeHead(413, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'payload_too_large' }));
           logFn({ method: req.method, path: safePath, status: 413, ms: Date.now() - start });
@@ -134,8 +152,13 @@ export function createNodeServer(opts) {
   }, 15_000);
   outboxTimer.unref();
 
-  const pruneTimer = setInterval(() => {
-    app.domain.pruneExpired();
+  const pruneTimer = setInterval(async () => {
+    const pruned = app.domain.pruneExpired();
+    if (audioStore && pruned.prunedAudioKeys.length > 0) {
+      for (const key of pruned.prunedAudioKeys) {
+        await audioStore.delete(key);
+      }
+    }
   }, 60 * 60 * 1000);
   pruneTimer.unref();
 
@@ -154,7 +177,7 @@ export function createNodeServer(opts) {
     store.close();
   }
 
-  return { server, store, domain: app.domain, pumpOutbox, listen, close };
+  return { server, store, audioStore, domain: app.domain, pumpOutbox, listen, close };
 }
 
 function loadOAuthClientsFromEnv() {
@@ -176,6 +199,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
 
   const instance = createNodeServer({
     dbPath,
+    audioDir: process.env.AUDIO_DIR || undefined,
+    audioSigningSecret: process.env.AUDIO_SIGNING_SECRET || '',
+    publicOrigin: process.env.PUBLIC_ORIGIN || '',
     host,
     port,
     displayName: process.env.SKILL_DISPLAY_NAME || 'Queue Kindly',

@@ -6,9 +6,11 @@
 // - End-of-queue clears cursor so Mark Heard cannot blindly acknowledge
 // - APL uses ScrollView + wrapped row buttons + datasources (no interpolation injection)
 // - Household-safe: authenticates strictly via per-account OAuth accessToken, never deviceId
+import { isEchoPlayableAudioMime } from './audio-store.mjs';
 import { escapeXml, formatReadBack, validateMessageText } from './domain.mjs';
 
 export const DEFAULT_DISPLAY_NAME = 'Queue Kindly';
+const AUDIO_TOKEN_PREFIX = 'qk-msg:';
 
 /**
  * Check whether the device advertises APL support.
@@ -16,6 +18,55 @@ export const DEFAULT_DISPLAY_NAME = 'Queue Kindly';
  */
 function supportsAPL(envelope) {
   return Boolean(envelope?.context?.System?.device?.supportedInterfaces?.['Alexa.Presentation.APL']);
+}
+
+/**
+ * Check whether the device advertises AudioPlayer support.
+ * @param {any} envelope
+ */
+function supportsAudioPlayer(envelope) {
+  return Boolean(envelope?.context?.System?.device?.supportedInterfaces?.AudioPlayer);
+}
+
+/** @param {number | null | undefined} ms */
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || Number(ms) <= 0) return '';
+  const totalSec = Math.round(Number(ms) / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+/** @param {unknown} token */
+function extractAudioMessageId(token) {
+  if (typeof token !== 'string' || !token.startsWith(AUDIO_TOKEN_PREFIX)) return null;
+  const id = token.slice(AUDIO_TOKEN_PREFIX.length);
+  return id.length > 0 ? id : null;
+}
+
+/**
+ * Build an ASK AudioPlayer.Play directive (never uses SSML <audio>).
+ * @param {any} msg
+ * @param {string} url
+ * @param {string} displayName
+ * @param {number} [offsetMs=0]
+ */
+function buildAudioPlayDirective(msg, url, displayName, offsetMs = 0) {
+  return {
+    type: 'AudioPlayer.Play',
+    playBehavior: 'REPLACE_ALL',
+    audioItem: {
+      stream: {
+        url,
+        token: `${AUDIO_TOKEN_PREFIX}${msg.id}`,
+        offsetInMilliseconds: Math.max(0, Math.floor(Number(offsetMs) || 0)),
+      },
+      metadata: {
+        title: `Voice memo from ${msg.fromLabel}`,
+        subtitle: displayName,
+      },
+    },
+  };
 }
 
 /**
@@ -173,17 +224,24 @@ function buildAplDirective(domain, principal, view, opts) {
   } else if (effectiveView === 'review' && draft) {
     items.push(dynText('${viewData.recipientHeading}', '26dp', '#E2E8F0'));
     items.push(dynText('${viewData.draftText}', '30dp', '#FFFFFF'));
+    const reviewButtons =
+      draft.kind === 'voice_memo'
+        ? [
+            makeButton('Deliver', ['deliver', draft.id, draft.revision, draft.nonce]),
+            makeButton('Cancel', ['cancel']),
+          ]
+        : [
+            makeButton('Deliver', ['deliver', draft.id, draft.revision, draft.nonce]),
+            makeButton('Edit', ['compose']),
+            makeButton('Cancel', ['cancel']),
+          ];
     items.push({
       type: 'Container',
       direction: 'row',
       wrap: 'wrap',
       spacing: '12dp',
       justifyContent: 'center',
-      items: [
-        makeButton('Deliver', ['deliver', draft.id, draft.revision, draft.nonce]),
-        makeButton('Edit', ['compose']),
-        makeButton('Cancel', ['cancel']),
-      ],
+      items: reviewButtons,
     });
   } else if (effectiveView === 'read' && opts.message) {
     items.push(dynText('${viewData.senderHeading}', '26dp', '#E2E8F0'));
@@ -255,10 +313,25 @@ function buildAplDirective(domain, principal, view, opts) {
         accountBanner: `Signed in as ${principal.displayName}`,
         statusBanner: opts.statusBanner ?? '',
         waitingText: `${pending.length} waiting`,
-        recipientHeading: `Note to ${recipientLabel}`,
-        senderHeading: opts.message ? `From ${opts.message.fromLabel}` : '',
-        draftText: draft?.text ?? '',
-        messageText: opts.message?.text ?? '',
+        recipientHeading:
+          draft?.kind === 'voice_memo'
+            ? `Voice memo to ${recipientLabel}${formatDuration(draft.audioDurationMs) ? ` (${formatDuration(draft.audioDurationMs)})` : ''}`
+            : `Note to ${recipientLabel}`,
+        senderHeading: opts.message
+          ? opts.message.kind === 'voice_memo'
+            ? `From ${opts.message.fromLabel} (Voice memo${formatDuration(opts.message.audioDurationMs) ? `, ${formatDuration(opts.message.audioDurationMs)}` : ''})`
+            : `From ${opts.message.fromLabel}`
+          : '',
+        draftText:
+          draft?.kind === 'voice_memo'
+            ? draft.text || 'Voice memo ready to deliver.'
+            : draft?.text ?? '',
+        messageText:
+          opts.message?.kind === 'voice_memo'
+            ? opts.message.transcript ||
+              opts.message.text ||
+              'Voice memo — open web inbox or say Listen to letters to play.'
+            : opts.message?.text ?? '',
       },
     },
   };
@@ -278,16 +351,22 @@ function defaultRecipientInfo(domain, principal) {
  * Handle a verified ASK request envelope.
  * @param {ReturnType<import('./domain.mjs').createDomain>} domain
  * @param {any} envelope
- * @param {{ displayName?: string }} [opts]
+ * @param {{ displayName?: string, buildAudioUrl?: (msg: any) => string | null }} [opts]
  */
 export function handleAskEnvelope(domain, envelope, opts = {}) {
   const displayName = opts.displayName || DEFAULT_DISPLAY_NAME;
   const req = envelope?.request ?? {};
+  const reqType = typeof req.type === 'string' ? req.type : '';
   const sessionId = envelope?.session?.sessionId ?? null;
   const alexaUserId = envelope?.context?.System?.user?.userId ?? envelope?.session?.user?.userId ?? null;
   const { token, isAccountLevel } = extractOAuthInfo(envelope);
 
-  if (req.type === 'SessionEndedRequest' && !token) {
+  // AudioPlayer lifecycle notifications NEVER auto-acknowledge or alter queue cursor.
+  if (reqType.startsWith('AudioPlayer.') || reqType === 'System.ExceptionEncountered') {
+    return { version: '1.0', response: {} };
+  }
+
+  if (reqType === 'SessionEndedRequest' && !token) {
     return { version: '1.0', response: {} };
   }
 
@@ -310,13 +389,62 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
   }
 
   const show = supportsAPL(envelope);
+  const canAudio = supportsAudioPlayer(envelope);
+  const buildAudioUrl = typeof opts.buildAudioUrl === 'function' ? opts.buildAudioUrl : null;
   const apl = (/** @type {string} */ view, extra = {}) =>
     show ? buildAplDirective(domain, principal, view, { displayName, ...extra }) : null;
+
+  /**
+   * Resume/play a voice memo belonging strictly to principal as recipient.
+   * @param {string | null} msgId
+   * @param {number} offsetMs
+   */
+  function resolvePlayableRecipientMemo(msgId, offsetMs) {
+    if (!canAudio || !buildAudioUrl || !msgId) return null;
+    const msg = domain.getMessageForPrincipal(principal.id, msgId);
+    if (!msg || msg.toId !== principal.id || msg.kind !== 'voice_memo') return null;
+    if (!isEchoPlayableAudioMime(msg.audioMime)) return null;
+    const url = buildAudioUrl(msg);
+    if (!url) return null;
+    return buildAudioPlayDirective(msg, url, displayName, offsetMs);
+  }
 
   /** @type {any} */
   let reply;
 
-  if (req.type === 'SessionEndedRequest') {
+  if (reqType.startsWith('PlaybackController.')) {
+    // PlaybackController responses must contain directives only (no outputSpeech, card, or shouldEndSession).
+    if (reqType === 'PlaybackController.PauseCommandIssued') {
+      reply = { version: '1.0', response: { directives: [{ type: 'AudioPlayer.Stop' }] } };
+    } else if (reqType === 'PlaybackController.PlayCommandIssued') {
+      const ctxMsgId = extractAudioMessageId(envelope?.context?.AudioPlayer?.token) ?? domain.getCursor(principal.id);
+      const offsetMs = Math.max(0, Math.floor(Number(envelope?.context?.AudioPlayer?.offsetInMilliseconds ?? 0)));
+      const directive = resolvePlayableRecipientMemo(ctxMsgId, offsetMs);
+      reply = directive
+        ? { version: '1.0', response: { directives: [directive] } }
+        : { version: '1.0', response: {} };
+    } else if (reqType === 'PlaybackController.NextCommandIssued') {
+      const next = domain.showCurrent(principal.id, { action: 'next', silent: false });
+      const directive =
+        next.status === 'ok' && next.message.kind === 'voice_memo'
+          ? resolvePlayableRecipientMemo(next.message.id, 0)
+          : null;
+      reply = directive
+        ? { version: '1.0', response: { directives: [directive] } }
+        : { version: '1.0', response: {} };
+    } else if (reqType === 'PlaybackController.PreviousCommandIssued') {
+      const cur = domain.showCurrent(principal.id, { action: 'again', silent: false });
+      const directive =
+        cur.status === 'ok' && cur.message.kind === 'voice_memo'
+          ? resolvePlayableRecipientMemo(cur.message.id, 0)
+          : null;
+      reply = directive
+        ? { version: '1.0', response: { directives: [directive] } }
+        : { version: '1.0', response: {} };
+    } else {
+      reply = { version: '1.0', response: {} };
+    }
+  } else if (req.type === 'SessionEndedRequest') {
     domain.invalidateConfirmation(principal.id, sessionId);
     reply = { version: '1.0', response: {} };
   } else if (req.type === 'LaunchRequest') {
@@ -547,15 +675,71 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
         if (res.status === 'ok') {
           const countPrefix = action === 'read' ? `${res.pendingCount} waiting. ` : '';
           const urgentPrefix = res.message.urgent ? 'Urgent. ' : '';
-          reply = buildResponse(`${countPrefix}${urgentPrefix}From ${res.message.fromLabel}: ${res.message.text}`, {
-            listen: true,
-            visual: apl('read', { message: res.message }),
-          });
+          if (res.message.kind === 'voice_memo') {
+            const audioUrl =
+              canAudio && buildAudioUrl && isEchoPlayableAudioMime(res.message.audioMime)
+                ? buildAudioUrl(res.message)
+                : null;
+            if (audioUrl) {
+              // AudioPlayer.Play requires shouldEndSession: true and never uses SSML <audio>.
+              reply = buildResponse(`${countPrefix}${urgentPrefix}Voice memo from ${res.message.fromLabel}.`, {
+                endSession: true,
+                visual: buildAudioPlayDirective(res.message, audioUrl, displayName, 0),
+              });
+            } else {
+              const extra = res.message.transcript || res.message.text;
+              const extraText = extra ? ` ${extra}.` : '';
+              reply = buildResponse(
+                `${countPrefix}${urgentPrefix}Voice memo from ${res.message.fromLabel}.${extraText} Open web inbox to hear audio.`,
+                {
+                  listen: true,
+                  visual: apl('read', { message: res.message }),
+                },
+              );
+            }
+          } else {
+            reply = buildResponse(`${countPrefix}${urgentPrefix}From ${res.message.fromLabel}: ${res.message.text}`, {
+              listen: true,
+              visual: apl('read', { message: res.message }),
+            });
+          }
         } else {
           reply = buildResponse(
             res.pendingCount > 0 ? `End. ${res.pendingCount} waiting.` : 'No messages.',
             { visual: apl('home') },
           );
+        }
+        break;
+      }
+      case 'AMAZON.PauseIntent':
+        domain.invalidateConfirmation(principal.id);
+        if (canAudio) {
+          reply = {
+            version: '1.0',
+            response: {
+              directives: [{ type: 'AudioPlayer.Stop' }],
+              shouldEndSession: true,
+            },
+          };
+        } else {
+          reply = buildResponse('Paused.', { endSession: true });
+        }
+        break;
+      case 'AMAZON.ResumeIntent': {
+        const ctxMsgId =
+          extractAudioMessageId(envelope?.context?.AudioPlayer?.token) ?? domain.getCursor(principal.id);
+        const offsetMs = Math.max(0, Math.floor(Number(envelope?.context?.AudioPlayer?.offsetInMilliseconds ?? 0)));
+        const directive = resolvePlayableRecipientMemo(ctxMsgId, offsetMs);
+        if (directive) {
+          reply = {
+            version: '1.0',
+            response: {
+              directives: [directive],
+              shouldEndSession: true,
+            },
+          };
+        } else {
+          reply = buildResponse('No voice memo to resume.', { endSession: true });
         }
         break;
       }

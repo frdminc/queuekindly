@@ -9,11 +9,17 @@
   - **Option B — Deferred/scheduled or Focus-Mode-release automatic spoken playback** (would act closer to a timed announcement, and also faces Alexa platform constraints because Reminders, Proactive Events, and uninvoked custom skills do not provide arbitrary unsolicited voice-memo playback)?
 - Phase 1 implements the **silent-arrival, recipient-pulled STT/TTS + APL text baseline** (with voice-memo metadata columns ready). Do not treat silent pull and deferred auto-announce as equivalent until Daniel confirms which delivery behavior is desired.
 
-## Naming Direction & Current ASK Skill State
+## Naming Direction, Current ASK Skill State & Beta/Certification Rules
 
 - Current chosen direction: **Queue Kindly** (spoken invocation candidate: `"queue kindly"`), kept configurable via `SKILL_DISPLAY_NAME` and `ask/interaction-model.json`.
 - Amazon US Alexa Skills search returned no results for `"Queue Kindly"`, which does **not** prove invocation availability, trademark clearance, or real-device recognition.
 - Existing Development skill `"Queue Kindly"` (`English (US)`, `Custom`, `Provision your own`) has `ask/interaction-model.json` saved (16 intents, 1 slot) and ASK APL enabled/saved for Hub Round and Landscape Small/Medium/Large; build #3 passed with zero displayed errors/warnings. This is only the Phase 1 text/STT/TTS/APL baseline; `AudioPlayer` and testing remain off, with no endpoint, Beta invite, or publication enabled.
+- **Beta Testing vs Formal Certification (Amazon docs verified 2026-12-31):**
+  - **No certification is required to start a Beta**, although the build and required Distribution fields must be complete and **Certification → Validation** must pass.
+  - **Amazon no longer emails testers automatically**; the operator shares the Beta invite link manually with each invited Amazon account.
+  - Beta testing is time-limited (90-day cycle) and **not** a permanent distribution route.
+  - **Formal release review** is **Certification → Submission** after validation, offering either *certify and publish now* or *certify now and publish later* (a later publish date triggers another review).
+  - **Honesty invariant:** Passing Validation or starting a Beta is **not** proof of raw Echo microphone capture, Echo Show Silk `getUserMedia` support, or automatic deferred playback support.
 
 ## Voice Memo ("Queued Alexa Announce") Platform Feasibility & Open Questions
 
@@ -38,7 +44,23 @@
 4. **Optional STT transcription of voice memos:** Helpful for silent reading on Echo Show / web UI, accessibility, and automated safety screening if required by §11(e). Decide whether transcription is opt-in and where it runs (cost & privacy).
 5. **Object-store retention & encryption:** Store voice-memo blobs in Cloudflare R2 (metadata already modeled on `messages` and `drafts` via `kind`, `audio_key`, `audio_mime`, `audio_duration_ms`, `transcript`) with bounded TTL after acknowledgement and verified deletion on export/account removal.
 
-## ASK Policy §11(e), Capture & Voice-Memo Playback — Draft Support Inquiry (NOT SENT)
+## Actual Mandatory Prerequisites & Concrete Next GUI Steps (Beta Path)
+
+Per operator preference, we advance local implementation, tests, and staging readiness rather than waiting on broad hypothetical policy inquiries. The long Support inquiry draft below is retained only as an **archived unsent reference**.
+
+### Mandatory Prerequisites Before Enabling Beta
+1. **Approved staging HTTPS:443 endpoint** with CA-trusted TLS (e.g., Cloudflare Workers + DO + R2 per [cloudflare-staging-checklist.md](cloudflare-staging-checklist.md)).
+2. **Fresh QueueKindly-scoped secrets:** `OAUTH_CLIENTS_JSON`, `BACKUP_PASSPHRASE`, `ASK_SKILL_IDS`, and `AUDIO_SIGNING_SECRET` (plus optional `PUBLIC_ORIGIN` and `AUDIO_BUCKET` R2 binding for voice memos).
+3. **Optional Echo `AudioPlayer` playback upgrade (when approved):** toggle `AudioPlayer` ON in ASK Build → Interfaces, import [`ask/interaction-model-audioplayer.json`](../ask/interaction-model-audioplayer.json) (18 intents adding `AMAZON.PauseIntent` and `AMAZON.ResumeIntent`), and rebuild.
+4. **Account Linking fields:** configure Authorization URI (`/oauth/authorize`), Access Token URI (`/oauth/token`), client ID/secret, and Amazon redirect URIs.
+5. **Required Distribution fields:** skill description, example phrases, `108x108` and `512x512` icons, public Privacy Policy URL (`/privacy`), and Terms of Use URL (`/terms`) — `/privacy` and `/terms` are already served by the app router.
+6. **Certification → Validation** must pass with zero blocking errors.
+7. **Manual Beta link distribution:** once Beta starts, manually share the invite link with each invited household Amazon account (Amazon no longer emails testers automatically).
+
+### Separate Formal Publication Gate (NOT Started)
+- **Certification → Submission** after Validation (certify & publish now, or certify now & publish later — a later publish date triggers another review), plus any Amazon §11(e) review feedback that arises during certification.
+
+## Archived Support Inquiry Draft (UNSENT REFERENCE — Not Blocking Local Work or Beta Prep)
 
 Amazon's [Policy Requirements for an Alexa Skill](https://developer.amazon.com/en-US/docs/alexa/custom-skills/policy-requirements-for-an-alexa-skill.html) restrict unmoderated user-generated content (§11(e)). Below is the revised draft inquiry for operator review before sending to Amazon Developer Support:
 
@@ -76,12 +98,17 @@ Amazon's [Policy Requirements for an Alexa Skill](https://developer.amazon.com/e
 - [x] Durable restart, SQLite backup/restore, and encrypted snapshot export/import verified.
 - [ ] Live Cloudflare Workers/DO/R2 staging smoke test (pending operator approval & domain/TLS).
 
-### 2. Phase 2 Voice-Memo Capture & Playback (After Support Reply & Product-Choice Decision)
+### 2. Local Voice-Memo & `AudioPlayer` Core (Implemented Locally — Echo Capture & Auto-Announce Remain Unproven)
+- [x] Portable `AudioStore` contract (`memory`, local atomic `fs`, Cloudflare `r2`) with magic-byte sniffing (`MP3`, `M4A/MP4`, `WebM`, `Ogg`, `WAV`), `2 MiB` cap, and principal-scoped `audioKey` ownership enforcement.
+- [x] Short-lived HMAC-signed HTTPS:443 URLs (`/media/audio/:id`, `Range` `206`/`416`, `Cache-Control: no-store`, `nosniff`) plus session-authenticated `/api/drafts/audio` and `/api/messages/:id/audio` (never auto-acknowledge).
+- [x] ASK `AudioPlayer.Play` directive (never SSML `<audio>`), `AMAZON.PauseIntent`/`AMAZON.ResumeIntent` (`ask/interaction-model-audioplayer.json`, 18 intents), `AudioPlayer.*` no-auto-ack handlers, `PlaybackController.*` directive-only handlers, and cross-account token replay protection.
+- [x] Public `/privacy` and `/terms` pages (Distribution/Validation prerequisites) and web UI voice-memo upload + feature-detected `MediaRecorder` compose.
+- [x] Orphan draft blob cleanup on overwrite/cancel and `pruneExpired()` deletion of acknowledged audio blobs (unread memos preserved).
 - [ ] Confirm silent recipient-pulled vs deferred auto-announce delivery choice.
-- [ ] Confirm Amazon's response on ASK direct capture, §11(e), and `AudioPlayer` for private voice memos.
-- [ ] Choose browser audio format / transcoding strategy (`WebM/Opus` -> `MP3`/`AAC/M4A`).
-- [ ] Implement authenticated companion web recording/upload to R2, signed short-lived `AudioPlayer.Play` URLs, `AMAZON.PauseIntent`/`AMAZON.ResumeIntent`, playback event handlers (never auto-acknowledge), and optional opt-in transcription.
+- [ ] Choose browser audio format / transcoding strategy (`WebM/Opus` -> `MP3`/`AAC/M4A` for Chrome/Android Echo playback).
+- [ ] Optional opt-in transcription for accessibility / silent Echo Show reading.
 - [ ] Hardware-test Echo Show Silk browser `getUserMedia` / `MediaRecorder` availability on the exact target device.
+- [ ] Verify Echo `AudioPlayer.Play` streaming over real CA-trusted HTTPS:443 staging once approved.
 
 ### 3. Real-Device Acoustic Trial (Gate 2)
 - Evaluate candidate phrases (`"queue kindly"` and backups) on physical Echo hardware at realistic distances across quiet room, TV/conversation background, and overlapping household speech.

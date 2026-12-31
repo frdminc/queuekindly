@@ -12,6 +12,7 @@ SKILL_DISPLAY_NAME = "Queue Kindly"
 COOKIE_SECURE = "true"
 SOURCE_URL = "https://github.com/frdminc/queuekindly"
 # ASK_SKILL_IDS = "amzn1.ask.skill.REPLACE_AFTER_APPROVAL"
+# PUBLIC_ORIGIN = "https://REPLACE_AFTER_APPROVAL"
 
 [durable_objects]
 bindings = [
@@ -27,6 +28,11 @@ new_sqlite_classes = ["QueueKindlyVault"]
 # binding = "BACKUP_BUCKET"
 # bucket_name = "queuekindly-backups"
 
+# Optional voice-memo audio blob bucket (R2). Set AUDIO_SIGNING_SECRET via `wrangler secret put`.
+# [[r2_buckets]]
+# binding = "AUDIO_BUCKET"
+# bucket_name = "queuekindly-audio"
+
 # Daily encrypted snapshot backup at 04:17 UTC
 # [triggers]
 # crons = ["17 4 * * *"]
@@ -37,3 +43,4 @@ new_sqlite_classes = ["QueueKindlyVault"]
 # - VOICEMONKEY_TOKEN
 # - INDICATOR_WEBHOOK_TOKEN
 # - BACKUP_PASSPHRASE
+# - AUDIO_SIGNING_SECRET

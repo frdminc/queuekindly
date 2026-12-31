@@ -1,11 +1,31 @@
 // @ts-check
 // Portable Web-standard Fetch API router shared by Node.js HTTP server and Cloudflare Workers.
+import { randomUUID } from 'node:crypto';
+import {
+  buildAudioKey,
+  detectAudioFormat,
+  isEchoPlayableAudioMime,
+  MAX_AUDIO_BYTES,
+} from './audio-store.mjs';
 import { createDomain, DomainError } from './domain.mjs';
 import { DEFAULT_DISPLAY_NAME, handleAskEnvelope } from './ask-handler.mjs';
 import { AskVerificationError, createCertCache, verifyAskRequest } from './ask-verify.mjs';
 import { SCHEMA_VERSION } from './schema.mjs';
-import { timingSafeEqualStr } from './crypto-utils.mjs';
-import { APP_CSS, APP_JS, renderAppPage, renderLoginPage, renderOAuthConsentPage } from './web-ui.mjs';
+import {
+  AUDIO_URL_TTL_SEC,
+  signAudioAccess,
+  timingSafeEqualStr,
+  verifyAudioAccess,
+} from './crypto-utils.mjs';
+import {
+  APP_CSS,
+  APP_JS,
+  renderAppPage,
+  renderLoginPage,
+  renderOAuthConsentPage,
+  renderPrivacyPage,
+  renderTermsPage,
+} from './web-ui.mjs';
 
 export const DEFAULT_SOURCE_URL = 'https://github.com/frdminc/queuekindly';
 export const MAX_BODY_BYTES = 64 * 1024;
@@ -13,7 +33,7 @@ const SESSION_COOKIE = 'qk_session';
 
 const SECURITY_HEADERS = Object.freeze({
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
 });
@@ -132,15 +152,96 @@ function scopedIdempotencyKey(rawKey, pathname) {
 }
 
 /**
+ * Serve audio bytes with single-range HTTP 206 support (GET & HEAD, no-store, nosniff).
+ * @param {Uint8Array} bytes
+ * @param {string} contentType
+ * @param {Request} request
+ */
+function serveAudioResponse(bytes, contentType, request) {
+  const total = bytes.byteLength;
+  const isHead = request.method.toUpperCase() === 'HEAD';
+  const baseHeaders = {
+    'Content-Type': contentType,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+    ...SECURITY_HEADERS,
+  };
+  const rangeHeader = request.headers.get('range');
+  if (!rangeHeader) {
+    return new Response(isHead ? null : bytes, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        'Content-Length': String(total),
+      },
+    });
+  }
+  const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+  if (!m || (m[1] === '' && m[2] === '')) {
+    return new Response(null, {
+      status: 416,
+      headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` },
+    });
+  }
+  let start = 0;
+  let end = total - 1;
+  if (m[1] === '') {
+    const suffixLen = Number(m[2]);
+    if (!Number.isInteger(suffixLen) || suffixLen <= 0) {
+      return new Response(null, {
+        status: 416,
+        headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` },
+      });
+    }
+    start = Math.max(0, total - suffixLen);
+  } else {
+    start = Number(m[1]);
+    end = m[2] === '' ? total - 1 : Number(m[2]);
+  }
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= total || end < start) {
+    return new Response(null, {
+      status: 416,
+      headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` },
+    });
+  }
+  end = Math.min(end, total - 1);
+  const slice = bytes.subarray(start, end + 1);
+  return new Response(isHead ? null : slice, {
+    status: 206,
+    headers: {
+      ...baseHeaders,
+      'Content-Range': `bytes ${start}-${end}/${total}`,
+      'Content-Length': String(slice.byteLength),
+    },
+  });
+}
+
+/**
+ * Decode an optional URI-encoded header value safely.
+ * @param {string | null} raw
+ */
+function decodeHeaderText(raw) {
+  if (raw === null || raw === '') return '';
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new DomainError('invalid_header', 'Malformed encoded header value.', 400);
+  }
+}
+
+/**
  * Create a Fetch-standard request handler over a SqlStore.
  * @param {{
  *   store: import('./store-sqlite.mjs').SqlStore,
+ *   audioStore?: import('./audio-store.mjs').AudioStore | null,
  *   config?: {
  *     displayName?: string,
  *     allowedSkillIds?: readonly string[],
  *     oauthClients?: ReadonlyArray<{ clientId: string, clientSecret: string, redirectUris: readonly string[] }>,
  *     cookieSecure?: boolean,
  *     sourceUrl?: string,
+ *     audioSigningSecret?: string,
+ *     publicOrigin?: string,
  *   },
  *   askVerifierOpts?: {
  *     fetchCertChain?: (url: URL) => Promise<string>,
@@ -153,6 +254,7 @@ function scopedIdempotencyKey(rawKey, pathname) {
  */
 export function createAppHandler(opts) {
   const store = opts.store;
+  const audioStore = opts.audioStore ?? null;
   const now = opts.now ?? (() => Date.now());
   const domain = createDomain(store, { now });
   const cfg = opts.config ?? {};
@@ -161,6 +263,8 @@ export function createAppHandler(opts) {
   const oauthClients = new Map((cfg.oauthClients ?? []).map((c) => [c.clientId, c]));
   const cookieSecure = cfg.cookieSecure !== false;
   const sourceUrl = cfg.sourceUrl || DEFAULT_SOURCE_URL;
+  const audioSigningSecret = typeof cfg.audioSigningSecret === 'string' ? cfg.audioSigningSecret : '';
+  const publicOrigin = typeof cfg.publicOrigin === 'string' ? cfg.publicOrigin.trim().replace(/\/+$/, '') : '';
   const certCache = opts.askVerifierOpts?.certCache ?? createCertCache();
 
   /** @param {Request} request */
@@ -203,6 +307,14 @@ export function createAppHandler(opts) {
     return client;
   }
 
+  /** @param {any} msg */
+  function withEchoFlag(msg) {
+    return {
+      ...msg,
+      echoPlayable: msg.kind === 'voice_memo' ? isEchoPlayableAudioMime(msg.audioMime) : null,
+    };
+  }
+
   /** @param {string} principalId */
   function buildClientState(principalId) {
     const principal = domain.getPrincipal(principalId);
@@ -211,20 +323,55 @@ export function createAppHandler(opts) {
       principal,
       contacts: domain.listContacts(principalId),
       indicator: domain.getIndicatorState(principalId),
-      pendingInbox: domain.getInbox(principalId),
-      history: domain.getHistory(principalId, 50),
+      pendingInbox: domain.getInbox(principalId).map(withEchoFlag),
+      history: domain.getHistory(principalId, 50).map(withEchoFlag),
       draft: draft
         ? {
             id: draft.id,
             revision: draft.revision,
+            nonce: draft.nonce,
             recipientId: draft.recipientId,
             recipientLabel: draft.recipientLabel,
             text: draft.text,
+            kind: draft.kind,
+            audioMime: draft.audioMime,
+            audioDurationMs: draft.audioDurationMs,
+            echoPlayable: draft.kind === 'voice_memo' ? isEchoPlayableAudioMime(draft.audioMime) : null,
             urgent: draft.urgent,
             confirmedUntil: draft.confirmedUntil,
           }
         : null,
     };
+  }
+
+  /**
+   * Build a short-lived HTTPS:443 signed URL for Echo AudioPlayer streaming.
+   * @param {string} fallbackOrigin
+   */
+  function makeAudioUrlBuilder(fallbackOrigin) {
+    const origin = (publicOrigin || fallbackOrigin).replace(/\/+$/, '');
+    return (/** @type {any} */ msg) => {
+      if (!audioStore || audioSigningSecret.length < 16) return null;
+      if (!origin.startsWith('https://')) return null;
+      if (!msg?.audioKey || !isEchoPlayableAudioMime(msg.audioMime)) return null;
+      const exp = Math.floor(now() / 1000) + AUDIO_URL_TTL_SEC;
+      const sig = signAudioAccess({
+        messageId: msg.id,
+        principalId: msg.toId,
+        audioKey: msg.audioKey,
+        expiresAtSec: exp,
+        secret: audioSigningSecret,
+      });
+      return `${origin}/media/audio/${encodeURIComponent(msg.id)}?exp=${exp}&sig=${encodeURIComponent(sig)}`;
+    };
+  }
+
+  /** @param {string | null} audioKey */
+  async function deleteIfUnreferenced(audioKey) {
+    if (!audioStore || !audioKey) return;
+    if (!domain.isAudioKeyReferenced(audioKey)) {
+      await audioStore.delete(audioKey);
+    }
   }
 
   /**
@@ -278,6 +425,47 @@ export function createAppHandler(opts) {
         });
       }
 
+      // Public privacy & terms pages (ASK Distribution / Validation prerequisites)
+      if (method === 'GET' && pathname === '/privacy') {
+        return htmlRes(200, renderPrivacyPage({ displayName, sourceUrl }));
+      }
+      if (method === 'GET' && pathname === '/terms') {
+        return htmlRes(200, renderTermsPage({ displayName, sourceUrl }));
+      }
+
+      // Short-lived HMAC-signed HTTPS:443 voice-memo streaming endpoint for Echo AudioPlayer
+      const mediaMatch = pathname.match(/^\/media\/audio\/([^/]+)$/);
+      if ((method === 'GET' || method === 'HEAD') && mediaMatch) {
+        if (!audioStore || audioSigningSecret.length < 16) {
+          return jsonRes(403, { error: 'forbidden' });
+        }
+        const messageId = decodeURIComponent(mediaMatch[1]);
+        const expRaw = url.searchParams.get('exp');
+        const sig = url.searchParams.get('sig');
+        const exp = expRaw !== null && /^\d+$/.test(expRaw) ? Number(expRaw) : NaN;
+        const msg = domain.getRecipientMessageById(messageId);
+        if (!msg || msg.kind !== 'voice_memo' || !msg.audioKey) {
+          return jsonRes(403, { error: 'forbidden' });
+        }
+        const ok = verifyAudioAccess({
+          messageId: msg.id,
+          principalId: msg.toId,
+          audioKey: msg.audioKey,
+          expiresAtSec: exp,
+          sig,
+          secret: audioSigningSecret,
+          nowMs: now(),
+        });
+        if (!ok) {
+          return jsonRes(403, { error: 'forbidden' });
+        }
+        const stored = await audioStore.get(msg.audioKey);
+        if (!stored) {
+          return jsonRes(404, { error: 'not_found' });
+        }
+        return serveAudioResponse(stored.bytes, msg.audioMime || stored.contentType, request);
+      }
+
       // Official ASK HTTPS skill endpoint (strict signature + cert chain + timestamp + skill ID check)
       if (method === 'POST' && pathname === '/alexa') {
         const rawBytes = await readBoundedBytes(request);
@@ -297,7 +485,10 @@ export function createAppHandler(opts) {
           rootCerts: opts.askVerifierOpts?.rootCerts,
           certCache,
         });
-        const askResponse = handleAskEnvelope(domain, parsedBody, { displayName });
+        const askResponse = handleAskEnvelope(domain, parsedBody, {
+          displayName,
+          buildAudioUrl: makeAudioUrlBuilder(url.origin),
+        });
         if (opts.onOutboxEnqueued) {
           await opts.onOutboxEnqueued();
         }
@@ -506,6 +697,32 @@ export function createAppHandler(opts) {
           });
         }
 
+        // Session-authenticated preview of own voice-memo draft (never acknowledges)
+        if ((method === 'GET' || method === 'HEAD') && pathname === '/api/drafts/audio') {
+          if (!audioStore) return jsonRes(404, { error: 'not_found' });
+          const draft = domain.getDraft(pid);
+          if (!draft || draft.kind !== 'voice_memo' || !draft.audioKey) {
+            return jsonRes(404, { error: 'not_found' });
+          }
+          const stored = await audioStore.get(draft.audioKey);
+          if (!stored) return jsonRes(404, { error: 'not_found' });
+          return serveAudioResponse(stored.bytes, draft.audioMime || stored.contentType, request);
+        }
+
+        // Session-authenticated voice-memo playback for recipient or sender (never acknowledges)
+        const msgAudioMatch = pathname.match(/^\/api\/messages\/([^/]+)\/audio$/);
+        if ((method === 'GET' || method === 'HEAD') && msgAudioMatch) {
+          if (!audioStore) return jsonRes(404, { error: 'not_found' });
+          const messageId = decodeURIComponent(msgAudioMatch[1]);
+          const msg = domain.getMessageForPrincipal(pid, messageId);
+          if (!msg || msg.kind !== 'voice_memo' || !msg.audioKey) {
+            return jsonRes(404, { error: 'not_found' });
+          }
+          const stored = await audioStore.get(msg.audioKey);
+          if (!stored) return jsonRes(404, { error: 'not_found' });
+          return serveAudioResponse(stored.bytes, msg.audioMime || stored.contentType, request);
+        }
+
         // All mutating API routes require CSRF validation.
         checkCsrf(request, session);
 
@@ -515,15 +732,60 @@ export function createAppHandler(opts) {
           if (cached) return jsonRes(200, cached);
         }
 
+        if (method === 'POST' && pathname === '/api/drafts/voice-memo') {
+          if (!audioStore) {
+            return jsonRes(503, { error: 'Voice-memo storage is not configured.', code: 'audio_unconfigured' });
+          }
+          const rawBytes = await readBoundedBytes(request, MAX_AUDIO_BYTES);
+          const fmt = detectAudioFormat(rawBytes);
+          if (!fmt) {
+            return jsonRes(415, {
+              error: 'Unsupported audio format. Upload MP3, M4A/MP4, WebM, Ogg, or WAV (12 B - 2 MiB).',
+              code: 'unsupported_audio_format',
+            });
+          }
+          const recipientId = request.headers.get('x-qk-recipient-id') || undefined;
+          const urgentRaw = (request.headers.get('x-qk-urgent') || '').toLowerCase();
+          const urgent = urgentRaw === '1' || urgentRaw === 'true';
+          const durRaw = request.headers.get('x-qk-duration-ms');
+          const caption = decodeHeaderText(request.headers.get('x-qk-caption'));
+          const oldAudioKey = domain.getDraft(pid)?.audioKey ?? null;
+          const newAudioKey = buildAudioKey(pid, randomUUID(), fmt.ext);
+
+          await audioStore.put(newAudioKey, rawBytes, { contentType: fmt.mime });
+          let draft;
+          try {
+            draft = domain.saveDraft(pid, {
+              kind: 'voice_memo',
+              audioKey: newAudioKey,
+              audioMime: fmt.mime,
+              audioDurationMs: durRaw !== null && durRaw !== '' ? Number(durRaw) : null,
+              text: caption,
+              recipientId,
+              urgent,
+              mode: 'web',
+            });
+          } catch (err) {
+            await audioStore.delete(newAudioKey);
+            throw err;
+          }
+          if (oldAudioKey && oldAudioKey !== newAudioKey) {
+            await deleteIfUnreferenced(oldAudioKey);
+          }
+          return jsonRes(200, { draft, echoPlayable: fmt.echoPlayable });
+        }
+
         if (method === 'POST' && pathname === '/api/drafts/review') {
           const rawBytes = await readBoundedBytes(request);
           const body = parseJsonBody(rawBytes);
+          const oldAudioKey = domain.getDraft(pid)?.audioKey ?? null;
           const draft = domain.saveDraft(pid, {
             text: body.text,
             recipientId: body.recipientId || undefined,
             urgent: Boolean(body.urgent),
             mode: 'web',
           });
+          await deleteIfUnreferenced(oldAudioKey);
           return jsonRes(200, { draft });
         }
 
@@ -551,7 +813,9 @@ export function createAppHandler(opts) {
         }
 
         if (method === 'POST' && pathname === '/api/drafts/cancel') {
+          const oldAudioKey = domain.getDraft(pid)?.audioKey ?? null;
           domain.discardDraft(pid);
+          await deleteIfUnreferenced(oldAudioKey);
           return jsonRes(200, { ok: true });
         }
 
