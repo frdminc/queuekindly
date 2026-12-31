@@ -6,7 +6,15 @@ import { createDoStore } from '../core/store-do.mjs';
 import { createR2AudioStore } from '../core/audio-store.mjs';
 import { DEFAULT_ASK_ROOT_CERTS, parseRootCertsPem } from '../core/ask-roots.mjs';
 import { createAppHandler } from '../core/router.mjs';
-import { encryptSnapshot, exportBundle } from '../core/crypto-utils.mjs';
+import { DomainError } from '../core/domain.mjs';
+import {
+  decryptSnapshot,
+  encryptSnapshot,
+  exportBundle,
+  importBundle,
+  safeErrorMessage,
+  timingSafeEqualStr,
+} from '../core/crypto-utils.mjs';
 import {
   createMockAdapter,
   createVoiceMonkeyAdapter,
@@ -15,6 +23,96 @@ import {
 } from '../core/indicator.mjs';
 
 const DEFAULT_VAULT_NAME = 'primary';
+const ADMIN_MAX_BODY_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Authorize optional temporary /__admin/op requests (disabled -> 404 by default).
+ * @param {Request} request
+ * @param {any} env
+ */
+function authorizeAdmin(request, env) {
+  const token = env.ADMIN_TOKEN;
+  if (typeof token !== 'string' || token.length < 32) {
+    return { ok: false, status: 404, error: 'not_found' };
+  }
+  const url = new URL(request.url);
+  if (env.COOKIE_SECURE !== 'false' && url.protocol !== 'https:') {
+    return { ok: false, status: 403, error: 'https_required' };
+  }
+  if (request.method.toUpperCase() !== 'POST') {
+    return { ok: false, status: 405, error: 'method_not_allowed' };
+  }
+  const auth = request.headers.get('authorization') ?? '';
+  const m = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!m || !timingSafeEqualStr(m[1], token)) {
+    return { ok: false, status: 403, error: 'forbidden' };
+  }
+  return { ok: true, status: 200, error: '' };
+}
+
+/**
+ * Read bounded JSON request body (streaming cancel on overflow -> 413, bad JSON -> 400).
+ * @param {Request} request
+ * @param {number} maxBytes
+ */
+async function readBoundedJson(request, maxBytes) {
+  const lenHeader = request.headers.get('content-length');
+  if (lenHeader && Number(lenHeader) > maxBytes) {
+    throw new DomainError('payload_too_large', 'Request body too large.', 413);
+  }
+  /** @type {Uint8Array} */
+  let rawBytes;
+  if (!request.body || typeof request.body.getReader !== 'function') {
+    const buf = new Uint8Array(await request.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new DomainError('payload_too_large', 'Request body too large.', 413);
+    }
+    rawBytes = buf;
+  } else {
+    const reader = request.body.getReader();
+    /** @type {Uint8Array[]} */
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new DomainError('payload_too_large', 'Request body too large.', 413);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    rawBytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      rawBytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(rawBytes).toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('JSON object required');
+    }
+    return parsed;
+  } catch {
+    throw new DomainError('invalid_json', 'Malformed JSON body.', 400);
+  }
+}
+
+/** @param {number} status @param {any} body */
+function noStoreJson(status, body) {
+  return Response.json(body, {
+    status,
+    headers: { 'Cache-Control': 'no-store' },
+  });
+}
 
 /**
  * Parse runtime env bindings into router config (fail-closed defaults).
@@ -83,6 +181,78 @@ export class QueueKindlyVault {
   /** @param {Request} request */
   async fetch(request) {
     const url = new URL(request.url);
+    // Optional temporary DO provisioning / encrypted-restore endpoint (404 unless ADMIN_TOKEN >= 32 chars).
+    if (url.pathname === '/__admin/op') {
+      const auth = authorizeAdmin(request, this.env);
+      if (!auth.ok) {
+        return noStoreJson(auth.status, { ok: false, error: auth.error });
+      }
+      const redactSecrets = [this.env.ADMIN_TOKEN || '', this.env.BACKUP_PASSPHRASE || ''].filter(Boolean);
+      try {
+        const body = await readBoundedJson(request, ADMIN_MAX_BODY_BYTES);
+        const action = typeof body.action === 'string' ? body.action : '';
+        if (action === 'create_user') {
+          const user = this.app.domain.createPrincipal({
+            handle: body.handle,
+            displayName: body.displayName,
+            password: body.password,
+          });
+          return noStoreJson(201, {
+            ok: true,
+            action: 'create_user',
+            id: user.id,
+            handle: user.handle,
+            displayName: user.displayName,
+          });
+        }
+        if (action === 'link_contact') {
+          const owner = this.app.domain.getPrincipalByHandle(String(body.ownerHandle ?? ''));
+          const contact = this.app.domain.getPrincipalByHandle(String(body.contactHandle ?? ''));
+          if (!owner || !contact) {
+            return noStoreJson(404, { ok: false, error: 'principal_not_found' });
+          }
+          this.app.domain.addContact(owner.id, contact.id, String(body.label ?? contact.displayName), {
+            setDefault: Boolean(body.setDefault),
+          });
+          return noStoreJson(200, {
+            ok: true,
+            action: 'link_contact',
+            owner: owner.handle,
+            contact: contact.handle,
+            label: String(body.label ?? contact.displayName),
+          });
+        }
+        if (action === 'revoke_alexa') {
+          const user = this.app.domain.getPrincipalByHandle(String(body.handle ?? ''));
+          if (!user) return noStoreJson(404, { ok: false, error: 'principal_not_found' });
+          const revoked = this.app.domain.revokeAlexaAccess(user.id);
+          return noStoreJson(200, { ok: true, action: 'revoke_alexa', handle: user.handle, ...revoked });
+        }
+        if (action === 'delete_user') {
+          const user = this.app.domain.getPrincipalByHandle(String(body.handle ?? ''));
+          if (!user) return noStoreJson(404, { ok: false, error: 'principal_not_found' });
+          const result = this.app.domain.deletePrincipal(user.id);
+          const cleanup = await this.app.domain.drainAudioCleanup(this.audioStore, { redactSecrets });
+          return noStoreJson(200, { ok: true, action: 'delete_user', handle: user.handle, ...result, cleanup });
+        }
+        if (action === 'import_encrypted') {
+          if (!this.env.BACKUP_PASSPHRASE) {
+            return noStoreJson(503, { ok: false, error: 'backup_unconfigured' });
+          }
+          const snap = decryptSnapshot(body.envelope, String(this.env.BACKUP_PASSPHRASE));
+          const res = await importBundle(this.store, this.audioStore, snap, {
+            replace: body.replace !== false,
+          });
+          return noStoreJson(200, { ok: true, action: 'import_encrypted', ...res });
+        }
+        return noStoreJson(400, { ok: false, error: 'unknown_action' });
+      } catch (err) {
+        if (err instanceof DomainError) {
+          return noStoreJson(err.status, { ok: false, error: err.message, code: err.code });
+        }
+        return noStoreJson(400, { ok: false, error: safeErrorMessage(err, redactSecrets) });
+      }
+    }
     // Internal-only snapshot trigger invoked by scheduled() via DO stub (never public).
     if (request.method === 'POST' && url.pathname === '/__internal/backup') {
       if (request.headers.get('x-qk-internal') !== 'scheduled') {
@@ -92,11 +262,12 @@ export class QueueKindlyVault {
         return Response.json({ ok: false, error: 'backup_unconfigured' }, { status: 503 });
       }
       const ts = this.now();
-      const pruned = this.app.domain.pruneExpired();
-      if (this.env.AUDIO_BUCKET && pruned.prunedAudioKeys.length > 0) {
-        for (const audioKey of pruned.prunedAudioKeys) {
-          await this.env.AUDIO_BUCKET.delete(audioKey);
-        }
+      this.app.domain.pruneExpired();
+      let cleanup = { deleted: [], skippedReferenced: [], failed: [], remaining: 0 };
+      try {
+        cleanup = await this.app.domain.drainAudioCleanup(this.audioStore);
+      } catch {
+        // Never allow blob cleanup errors to abort the encrypted snapshot backup.
       }
       const snapshot = await exportBundle(this.store, this.audioStore, ts);
       const envelope = encryptSnapshot(snapshot, String(this.env.BACKUP_PASSPHRASE));
@@ -104,7 +275,13 @@ export class QueueKindlyVault {
       await this.env.BACKUP_BUCKET.put(key, JSON.stringify(envelope), {
         httpMetadata: { contentType: 'application/json' },
       });
-      return Response.json({ ok: true, key, prunedAudioCount: pruned.prunedAudioKeys.length });
+      return Response.json({
+        ok: true,
+        key,
+        prunedAudioCount: cleanup.deleted.length,
+        audioCleanupFailed: cleanup.failed.length,
+        audioCleanupRemaining: cleanup.remaining,
+      });
     }
     return this.app.handleRequest(request);
   }
@@ -134,6 +311,12 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/__internal/backup') {
       return new Response('Not found', { status: 404 });
+    }
+    if (url.pathname === '/__admin/op') {
+      const auth = authorizeAdmin(request, env);
+      if (!auth.ok) {
+        return noStoreJson(auth.status, { ok: false, error: auth.error });
+      }
     }
     const id = env.VAULT.idFromName(env.VAULT_NAME || DEFAULT_VAULT_NAME);
     const stub = env.VAULT.get(id);

@@ -159,14 +159,18 @@ export function createNodeServer(opts) {
   }, 15_000);
   outboxTimer.unref();
 
+  async function runPruneAndCleanup() {
+    const pruned = app.domain.pruneExpired();
+    const cleanup = await app.domain.drainAudioCleanup(audioStore, { redactSecrets });
+    for (const f of cleanup.failed) {
+      logFn({ event: 'audio_cleanup_error', audioKey: f.audioKey, error: f.error });
+    }
+    return { pruned, cleanup };
+  }
+
   const pruneTimer = setInterval(async () => {
     try {
-      const pruned = app.domain.pruneExpired();
-      if (audioStore && pruned.prunedAudioKeys.length > 0) {
-        for (const key of pruned.prunedAudioKeys) {
-          await audioStore.delete(key);
-        }
-      }
+      await runPruneAndCleanup();
     } catch (err) {
       logFn({ event: 'background_error', job: 'prune', error: safeErrorMessage(err, redactSecrets) });
     }
@@ -188,7 +192,7 @@ export function createNodeServer(opts) {
     store.close();
   }
 
-  return { server, store, audioStore, domain: app.domain, pumpOutbox, listen, close };
+  return { server, store, audioStore, domain: app.domain, pumpOutbox, runPruneAndCleanup, listen, close };
 }
 
 function loadOAuthClientsFromEnv() {

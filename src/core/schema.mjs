@@ -23,6 +23,7 @@ export const TABLE_ORDER = Object.freeze([
   'indicator_outbox',
   'indicator_outbox_deliveries',
   'urgent_events',
+  'audio_cleanup_queue',
   'schema_meta',
 ]);
 
@@ -193,6 +194,14 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     sender_id TEXT NOT NULL,
     recipient_id TEXT NOT NULL,
     created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS audio_cleanup_queue (
+    audio_key TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    queued_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(to_id, acknowledged_at, queued_at)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_id, queued_at)`,

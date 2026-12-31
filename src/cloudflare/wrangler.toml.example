@@ -46,3 +46,6 @@ new_sqlite_classes = ["QueueKindlyVault"]
 # - INDICATOR_WEBHOOK_TOKEN
 # - BACKUP_PASSPHRASE
 # - AUDIO_SIGNING_SECRET
+# - ADMIN_TOKEN (optional temporary >=32-char token for initial DO provisioning or
+#   encrypted-backup restore via POST /__admin/op; delete immediately afterward with
+#   `wrangler secret delete ADMIN_TOKEN` so /__admin/op returns 404 in normal operation)

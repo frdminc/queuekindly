@@ -11,6 +11,7 @@ import {
   generateToken,
   hashPassword,
   pkceS256,
+  safeErrorMessage,
   sha256Hex,
   timingSafeEqualStr,
   verifyPassword,
@@ -166,6 +167,31 @@ function publicPrincipal(row) {
  */
 export function createDomain(store, opts = {}) {
   const now = opts.now ?? (() => Date.now());
+
+  /**
+   * Enqueue an unreferenced audio blob key for durable deletion inside an active transaction.
+   * @param {string | null | undefined} audioKey
+   * @param {string} reason
+   * @param {number} ts
+   */
+  function enqueueAudioCleanupRow(audioKey, reason, ts) {
+    if (typeof audioKey !== 'string' || !audioKey) return false;
+    const ref = store.get(
+      `SELECT 1 AS ok FROM messages WHERE audio_key = ?
+       UNION ALL
+       SELECT 1 AS ok FROM drafts WHERE audio_key = ?
+       LIMIT 1`,
+      [audioKey, audioKey],
+    );
+    if (ref) return false;
+    store.run(
+      `INSERT INTO audio_cleanup_queue (audio_key, reason, attempts, last_error, queued_at, updated_at)
+       VALUES (?, ?, 0, NULL, ?, ?)
+       ON CONFLICT(audio_key) DO NOTHING`,
+      [audioKey, String(reason || 'orphan').slice(0, 64), ts, ts],
+    );
+    return true;
+  }
 
   /** @param {string} id */
   function getPrincipalRow(id) {
@@ -872,6 +898,9 @@ export function createDomain(store, opts = {}) {
             [principalId, rid],
           );
         }
+        if (existing?.audio_key && existing.audio_key !== audioKey) {
+          enqueueAudioCleanupRow(existing.audio_key, 'draft_replaced', ts);
+        }
         return this.getDraft(principalId);
       });
     },
@@ -925,9 +954,15 @@ export function createDomain(store, opts = {}) {
 
     /** @param {string} principalId */
     discardDraft(principalId) {
+      const ts = now();
       return store.transaction(() => {
+        const existing = store.get(`SELECT audio_key FROM drafts WHERE principal_id = ?`, [principalId]);
         store.run(`DELETE FROM draft_recipients WHERE principal_id = ?`, [principalId]);
-        return store.run(`DELETE FROM drafts WHERE principal_id = ?`, [principalId]).changes > 0;
+        const deleted = store.run(`DELETE FROM drafts WHERE principal_id = ?`, [principalId]).changes > 0;
+        if (deleted && existing?.audio_key) {
+          enqueueAudioCleanupRow(existing.audio_key, 'draft_discarded', ts);
+        }
+        return deleted;
       });
     },
 
@@ -1422,6 +1457,9 @@ export function createDomain(store, opts = {}) {
         ).changes;
         // Shared household-announce blobs must remain intact while ANY copy is still referenced.
         const prunedAudioKeys = candidateAudioKeys.filter((k) => !this.isAudioKeyReferenced(k));
+        for (const k of prunedAudioKeys) {
+          enqueueAudioCleanupRow(k, 'prune', ts);
+        }
         store.run(
           `DELETE FROM indicator_outbox_deliveries
            WHERE outbox_id IN (
@@ -1523,8 +1561,115 @@ export function createDomain(store, opts = {}) {
         store.run(`DELETE FROM principals WHERE id = ?`, [principalId]);
 
         const orphanedAudioKeys = candidateAudioKeys.filter((k) => !this.isAudioKeyReferenced(k));
+        for (const k of orphanedAudioKeys) {
+          enqueueAudioCleanupRow(k, 'delete_principal', ts);
+        }
         return { deleted: true, orphanedAudioKeys };
       });
+    },
+
+    /**
+     * Enqueue an unreferenced audio key for durable cleanup outside a larger transaction.
+     * @param {string | null | undefined} audioKey
+     * @param {string} [reason='orphan']
+     */
+    enqueueAudioCleanup(audioKey, reason = 'orphan') {
+      return enqueueAudioCleanupRow(audioKey, reason, now());
+    },
+
+    /**
+     * List pending durable audio cleanup rows oldest-first.
+     * @param {number} [limit=100]
+     */
+    listPendingAudioCleanup(limit = 100) {
+      const cap = Math.max(1, Math.min(1000, Number(limit) || 100));
+      return store
+        .all(
+          `SELECT audio_key, reason, attempts, last_error, queued_at, updated_at
+           FROM audio_cleanup_queue
+           ORDER BY queued_at ASC, audio_key ASC
+           LIMIT ?`,
+          [cap],
+        )
+        .map((r) => ({
+          audioKey: r.audio_key,
+          reason: r.reason,
+          attempts: Number(r.attempts),
+          lastError: r.last_error ?? null,
+          queuedAt: Number(r.queued_at),
+          updatedAt: Number(r.updated_at),
+        }));
+    },
+
+    /** @param {string} audioKey */
+    markAudioCleanupDone(audioKey) {
+      if (!audioKey) return 0;
+      return store.run(`DELETE FROM audio_cleanup_queue WHERE audio_key = ?`, [audioKey]).changes;
+    },
+
+    /**
+     * Record a failed blob deletion attempt without dropping the queued key.
+     * @param {string} audioKey
+     * @param {unknown} err
+     * @param {string[]} [redactSecrets]
+     */
+    recordAudioCleanupFailure(audioKey, err, redactSecrets = []) {
+      const ts = now();
+      const message = safeErrorMessage(err, redactSecrets);
+      return store.run(
+        `UPDATE audio_cleanup_queue
+         SET attempts = attempts + 1, last_error = ?, updated_at = ?
+         WHERE audio_key = ?`,
+        [message, ts, audioKey],
+      ).changes;
+    },
+
+    /**
+     * Drain queued audio blob deletions idempotently; catches failures per key so one error
+     * never blocks remaining entries or loses pending work.
+     * @param {import('./audio-store.mjs').AudioStore | null | undefined} audioStore
+     * @param {{ limit?: number, redactSecrets?: string[] }} [opts]
+     */
+    async drainAudioCleanup(audioStore, opts = {}) {
+      const pending = this.listPendingAudioCleanup(opts.limit ?? 100);
+      if (!audioStore) {
+        const remaining = Number(
+          store.get(`SELECT COUNT(*) AS cnt FROM audio_cleanup_queue`)?.cnt ?? 0,
+        );
+        return {
+          deleted: [],
+          skippedReferenced: [],
+          failed: [],
+          remaining,
+          pendingKeys: pending.map((r) => r.audioKey),
+        };
+      }
+      /** @type {string[]} */
+      const deleted = [];
+      /** @type {string[]} */
+      const skippedReferenced = [];
+      /** @type {Array<{ audioKey: string, error: string }>} */
+      const failed = [];
+      for (const item of pending) {
+        try {
+          if (this.isAudioKeyReferenced(item.audioKey)) {
+            this.markAudioCleanupDone(item.audioKey);
+            skippedReferenced.push(item.audioKey);
+            continue;
+          }
+          await audioStore.delete(item.audioKey);
+          this.markAudioCleanupDone(item.audioKey);
+          deleted.push(item.audioKey);
+        } catch (err) {
+          const message = safeErrorMessage(err, opts.redactSecrets ?? []);
+          this.recordAudioCleanupFailure(item.audioKey, err, opts.redactSecrets ?? []);
+          failed.push({ audioKey: item.audioKey, error: message });
+        }
+      }
+      const remaining = Number(
+        store.get(`SELECT COUNT(*) AS cnt FROM audio_cleanup_queue`)?.cnt ?? 0,
+      );
+      return { deleted, skippedReferenced, failed, remaining };
     },
 
     /**

@@ -618,3 +618,187 @@ test('CodeRabbit #11: exportBundle/importBundle restores voice-memo audio bytes 
   s2.close();
   s3.close();
 });
+
+test('CodeRabbit 5111722105: Cloudflare DO /__admin/op is 404 by default, enforces HTTPS + >=32-char Bearer token, provisions accounts, and restores encrypted bundles', async () => {
+  function makeR2() {
+    const items = new Map();
+    return {
+      items,
+      async put(key, value, opts) {
+        const src = typeof value === 'string' ? Buffer.from(value, 'utf8') : value;
+        const copy = new Uint8Array(src.byteLength);
+        copy.set(src);
+        items.set(key, { bytes: copy, httpMetadata: opts?.httpMetadata ?? {} });
+      },
+      async get(key) {
+        const hit = items.get(key);
+        if (!hit) return null;
+        return {
+          httpMetadata: hit.httpMetadata,
+          async arrayBuffer() {
+            return hit.bytes.buffer.slice(hit.bytes.byteOffset, hit.bytes.byteOffset + hit.bytes.byteLength);
+          },
+        };
+      },
+      async delete(key) {
+        items.delete(key);
+      },
+    };
+  }
+
+  const mockDo = createMockDoCtx();
+  const audioBucket = makeR2();
+  const backupPass = 'admin-op-backup-passphrase-1234';
+  const adminToken = 'a'.repeat(40);
+  const env = {
+    SKILL_DISPLAY_NAME: 'Queue Kindly',
+    AUDIO_BUCKET: audioBucket,
+    BACKUP_PASSPHRASE: backupPass,
+  };
+  const vault = new QueueKindlyVault(mockDo.ctx, env);
+  env.VAULT = { idFromName: () => 'primary', get: () => vault };
+
+  // Unset or too-short ADMIN_TOKEN -> 404 (disabled/invisible by default).
+  assert.equal(
+    (await workerDefault.fetch(new Request('https://edge.example.invalid/__admin/op', { method: 'POST', body: '{}' }), env)).status,
+    404,
+  );
+  env.ADMIN_TOKEN = 'too-short-token';
+  assert.equal(
+    (await workerDefault.fetch(new Request('https://edge.example.invalid/__admin/op', { method: 'POST', body: '{}' }), env)).status,
+    404,
+  );
+
+  // Enable >=32-char token: enforce HTTPS and Bearer equality.
+  env.ADMIN_TOKEN = adminToken;
+  assert.equal(
+    (
+      await workerDefault.fetch(
+        new Request('http://edge.example.invalid/__admin/op', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: '{}',
+        }),
+        env,
+      )
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await workerDefault.fetch(
+        new Request('https://edge.example.invalid/__admin/op', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer wrong-token' },
+          body: '{}',
+        }),
+        env,
+      )
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await workerDefault.fetch(
+        new Request('https://edge.example.invalid/__admin/op', { method: 'POST', body: '{}' }),
+        env,
+      )
+    ).status,
+    403,
+  );
+
+  const adminPost = (payload) =>
+    workerDefault.fetch(
+      new Request('https://edge.example.invalid/__admin/op', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+      env,
+    );
+
+  // Provision account-a and account-b + mutual link_contact.
+  const cA = await adminPost({ action: 'create_user', handle: 'account-a', displayName: 'Account A', password: 'account-a-password-123' });
+  assert.equal(cA.status, 201);
+  const cB = await adminPost({ action: 'create_user', handle: 'account-b', displayName: 'Account B', password: 'account-b-password-123' });
+  assert.equal(cB.status, 201);
+  const lAB = await adminPost({ action: 'link_contact', ownerHandle: 'account-a', contactHandle: 'account-b', label: 'Account B', setDefault: true });
+  assert.equal(lAB.status, 200);
+  const lBA = await adminPost({ action: 'link_contact', ownerHandle: 'account-b', contactHandle: 'account-a', label: 'Account A', setDefault: true });
+  assert.equal(lBA.status, 200);
+
+  // Both accounts can now sign in via /login.
+  for (const [h, pw] of [
+    ['account-a', 'account-a-password-123'],
+    ['account-b', 'account-b-password-123'],
+  ]) {
+    const loginRes = await workerDefault.fetch(
+      new Request('https://edge.example.invalid/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ handle: h, password: pw, next: '/' }),
+      }),
+      env,
+    );
+    assert.equal(loginRes.status, 303);
+    assert.match(loginRes.headers.get('set-cookie'), /qk_session=/);
+  }
+
+  // Upload memo from account-a, test revoke_alexa, then delete_user cleans up orphaned R2 blob.
+  const alice = vault.app.domain.getPrincipalByHandle('account-a');
+  const memoKey = `audio/${alice.id}/admin-memo.mp3`;
+  const mp3 = new Uint8Array(40);
+  mp3.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], 0);
+  await audioBucket.put(memoKey, mp3, { httpMetadata: { contentType: 'audio/mpeg' } });
+  vault.app.domain.saveDraft(alice.id, { kind: 'voice_memo', audioKey: memoKey, audioMime: 'audio/mpeg', mode: 'web' });
+  assert.equal(audioBucket.items.size, 1);
+
+  const revRes = await adminPost({ action: 'revoke_alexa', handle: 'account-a' });
+  assert.equal(revRes.status, 200);
+  const delRes = await adminPost({ action: 'delete_user', handle: 'account-a' });
+  assert.equal(delRes.status, 200);
+  const delJson = await delRes.json();
+  assert.equal(delJson.deleted, true);
+  assert.deepEqual(delJson.cleanup.deleted, [memoKey]);
+  assert.equal(audioBucket.items.size, 0);
+
+  // Restore an encrypted snapshot bundle + audio blob into a brand-new DO.
+  const srcStore = openSqliteStore(':memory:');
+  const srcAudio = createMemoryAudioStore();
+  const srcDomain = createDomain(srcStore);
+  const sa = srcDomain.createPrincipal({ handle: 'restored-a', displayName: 'Restored A', password: 'restored-password-123' });
+  const sb = srcDomain.createPrincipal({ handle: 'restored-b', displayName: 'Restored B', password: 'restored-password-123' });
+  srcDomain.addContact(sa.id, sb.id, 'Restored B', { setDefault: true });
+  const rKey = `audio/${sa.id}/restored.mp3`;
+  await srcAudio.put(rKey, mp3, { contentType: 'audio/mpeg' });
+  srcDomain.saveDraft(sa.id, { kind: 'voice_memo', audioKey: rKey, audioMime: 'audio/mpeg', mode: 'web' });
+  const sdr = srcDomain.getDraft(sa.id);
+  srcDomain.deliverDraft(sa.id, { mode: 'web', draftId: sdr.id, revision: sdr.revision, nonce: sdr.nonce });
+  const envelope = encryptSnapshot(await exportBundle(srcStore, srcAudio), backupPass);
+  srcStore.close();
+
+  const impRes = await adminPost({ action: 'import_encrypted', envelope, replace: true });
+  assert.equal(impRes.status, 200);
+  const impJson = await impRes.json();
+  assert.equal(impJson.restoredAudioCount, 1);
+  assert.deepEqual(impJson.verifiedAudioKeys, [rKey]);
+  assert.ok(await audioBucket.get(rKey));
+  assert.equal(vault.app.domain.getInbox(sb.id).length, 1);
+
+  // Removing ADMIN_TOKEN immediately disables /__admin/op back to 404.
+  delete env.ADMIN_TOKEN;
+  assert.equal(
+    (
+      await workerDefault.fetch(
+        new Request('https://edge.example.invalid/__admin/op', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: '{}',
+        }),
+        env,
+      )
+    ).status,
+    404,
+  );
+  mockDo.backing.close();
+});

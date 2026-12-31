@@ -8,7 +8,7 @@ import {
   MAX_AUDIO_BYTES,
 } from './audio-store.mjs';
 import { createDomain, DomainError } from './domain.mjs';
-import { DEFAULT_DISPLAY_NAME, handleAskEnvelope } from './ask-handler.mjs';
+import { DEFAULT_DISPLAY_NAME, extractOAuthInfo, handleAskEnvelope } from './ask-handler.mjs';
 import { AskVerificationError, createCertCache, verifyAskRequest } from './ask-verify.mjs';
 import { SCHEMA_VERSION } from './schema.mjs';
 import {
@@ -403,8 +403,13 @@ export function createAppHandler(opts) {
   /** @param {string | null} audioKey */
   async function deleteIfUnreferenced(audioKey) {
     if (!audioStore || !audioKey) return;
-    if (!domain.isAudioKeyReferenced(audioKey)) {
+    if (domain.isAudioKeyReferenced(audioKey)) return;
+    try {
       await audioStore.delete(audioKey);
+      domain.markAudioCleanupDone(audioKey);
+    } catch (err) {
+      domain.enqueueAudioCleanup(audioKey, 'retry');
+      domain.recordAudioCleanupFailure(audioKey, err);
     }
   }
 
@@ -519,10 +524,15 @@ export function createAppHandler(opts) {
           rootCerts: opts.askVerifierOpts?.rootCerts,
           certCache,
         });
+        const askPrincipal = domain.authenticateOAuthToken(extractOAuthInfo(parsedBody).token);
+        const oldAudioKey = askPrincipal ? (domain.getDraft(askPrincipal.id)?.audioKey ?? null) : null;
         const askResponse = handleAskEnvelope(domain, parsedBody, {
           displayName,
           buildAudioUrl: makeAudioUrlBuilder(url.origin),
         });
+        if (oldAudioKey) {
+          await deleteIfUnreferenced(oldAudioKey);
+        }
         if (opts.onOutboxEnqueued) {
           await opts.onOutboxEnqueued();
         }
@@ -802,7 +812,12 @@ export function createAppHandler(opts) {
               mode: 'web',
             });
           } catch (err) {
-            await audioStore.delete(newAudioKey);
+            try {
+              await audioStore.delete(newAudioKey);
+            } catch (cleanupErr) {
+              domain.enqueueAudioCleanup(newAudioKey, 'upload_rollback');
+              domain.recordAudioCleanupFailure(newAudioKey, cleanupErr);
+            }
             throw err;
           }
           if (oldAudioKey && oldAudioKey !== newAudioKey) {

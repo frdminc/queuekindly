@@ -152,13 +152,28 @@ switch (cmd) {
     try {
       const domain = createDomain(store);
       const pruned = domain.pruneExpired();
-      if (audioDir && pruned.prunedAudioKeys.length > 0) {
+      if (audioDir) {
         const audioStore = createFsAudioStore(audioDir);
-        for (const key of pruned.prunedAudioKeys) {
-          await audioStore.delete(key);
+        const cleanup = await domain.drainAudioCleanup(audioStore);
+        const ok = cleanup.failed.length === 0 && cleanup.remaining === 0;
+        console.log(JSON.stringify({ ok, pruned, cleanup }));
+        if (!ok) process.exitCode = 1;
+      } else {
+        const pending = domain.listPendingAudioCleanup(1000);
+        if (pending.length > 0) {
+          console.log(
+            JSON.stringify({
+              ok: false,
+              error: 'audio_dir_required_for_pending_cleanup',
+              pruned,
+              pendingAudioCleanup: pending.map((r) => r.audioKey),
+            }),
+          );
+          process.exitCode = 1;
+        } else {
+          console.log(JSON.stringify({ ok: true, pruned, pendingAudioCleanup: [] }));
         }
       }
-      console.log(JSON.stringify({ ok: true, pruned }));
     } finally {
       store.close();
     }
@@ -187,13 +202,29 @@ switch (cmd) {
       const user = domain.getPrincipalByHandle(handle);
       if (!user) throw new Error('Handle not found');
       const result = domain.deletePrincipal(user.id);
-      if (audioDir && result.orphanedAudioKeys.length > 0) {
+      if (audioDir) {
         const audioStore = createFsAudioStore(audioDir);
-        for (const key of result.orphanedAudioKeys) {
-          await audioStore.delete(key);
+        const cleanup = await domain.drainAudioCleanup(audioStore);
+        const ok = cleanup.failed.length === 0 && cleanup.remaining === 0;
+        console.log(JSON.stringify({ ok, handle: user.handle, ...result, cleanup }));
+        if (!ok) process.exitCode = 1;
+      } else {
+        const pending = domain.listPendingAudioCleanup(1000);
+        if (pending.length > 0) {
+          console.log(
+            JSON.stringify({
+              ok: false,
+              error: 'audio_dir_required_for_pending_cleanup',
+              handle: user.handle,
+              ...result,
+              pendingAudioCleanup: pending.map((r) => r.audioKey),
+            }),
+          );
+          process.exitCode = 1;
+        } else {
+          console.log(JSON.stringify({ ok: true, handle: user.handle, ...result, pendingAudioCleanup: [] }));
         }
       }
-      console.log(JSON.stringify({ ok: true, handle: user.handle, ...result }));
     } finally {
       store.close();
     }

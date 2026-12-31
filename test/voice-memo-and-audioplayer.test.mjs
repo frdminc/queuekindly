@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1056,4 +1057,260 @@ test('CodeRabbit #2 & #3: Resume aligns cursor before Mark heard, and PlaybackCo
   assert.match(mh.response.outputSpeech.ssml, /Marked heard\. 1 waiting\./);
   assert.ok(srv.domain.getMessageForPrincipal(bob.id, memoA).acknowledgedAt !== null);
   assert.equal(srv.domain.getMessageForPrincipal(bob.id, noteB).acknowledgedAt, null);
+});
+
+test('CodeRabbit 5111722108: durable audio_cleanup_queue retries failures in Worker backup, Node timer, and CLI prune', async (t) => {
+  // 1. Worker scheduled() backup with 2 expired acknowledged memos where delete fails on #1.
+  let nowMs = 1_700_000_000_000;
+  const mockDo = createMockDoCtx();
+  const backupBucket = createMockR2Bucket();
+  const baseAudio = createMockR2Bucket();
+  let failKey = '';
+  const flakyAudioBucket = {
+    items: baseAudio.items,
+    put: (k, v, o) => baseAudio.put(k, v, o),
+    get: (k) => baseAudio.get(k),
+    async delete(k) {
+      if (k === failKey) throw new Error('temporary r2 delete error secret-cleanup-tok');
+      return baseAudio.delete(k);
+    },
+  };
+  const env = {
+    SKILL_DISPLAY_NAME: 'Queue Kindly',
+    BACKUP_PASSPHRASE: 'cf-backup-passphrase-1234',
+    BACKUP_BUCKET: backupBucket,
+    AUDIO_BUCKET: flakyAudioBucket,
+    __now: () => nowMs,
+  };
+  const vault = new QueueKindlyVault(mockDo.ctx, env);
+  env.VAULT = { idFromName: () => 'primary-id', get: () => vault };
+  const cfDomain = createDomain(vault.store, { now: () => nowMs });
+  const a = cfDomain.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const b = cfDomain.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123' });
+  cfDomain.addContact(a.id, b.id, 'Bob', { setDefault: true });
+
+  const key1 = buildAudioKey(a.id, 'exp-1', 'mp3');
+  const key2 = buildAudioKey(a.id, 'exp-2', 'mp3');
+  await baseAudio.put(key1, makeMp3Bytes(32), { contentType: 'audio/mpeg' });
+  await baseAudio.put(key2, makeMp3Bytes(32), { contentType: 'audio/mpeg' });
+  for (const k of [key1, key2]) {
+    cfDomain.saveDraft(a.id, { kind: 'voice_memo', audioKey: k, audioMime: 'audio/mpeg', recipientId: b.id, mode: 'web' });
+    const dr = cfDomain.getDraft(a.id);
+    const mid = cfDomain.deliverDraft(a.id, { mode: 'web', draftId: dr.id, revision: dr.revision, nonce: dr.nonce }).messageId;
+    cfDomain.acknowledgeMessageById(b.id, mid);
+  }
+  nowMs += 100 * 86_400_000;
+  failKey = key1;
+
+  await workerDefault.scheduled({}, env);
+  // Backup MUST still have been written despite audio delete failure!
+  assert.equal(backupBucket.items.size, 1);
+  assert.equal(await baseAudio.get(key2), null);
+  assert.ok(await baseAudio.get(key1));
+  const pending1 = cfDomain.listPendingAudioCleanup();
+  assert.equal(pending1.length, 1);
+  assert.equal(pending1[0].audioKey, key1);
+  assert.equal(pending1[0].attempts, 1);
+
+  // Next scheduled() retries and drains key1 cleanly.
+  failKey = '';
+  await workerDefault.scheduled({}, env);
+  assert.equal(await baseAudio.get(key1), null);
+  assert.equal(cfDomain.listPendingAudioCleanup().length, 0);
+  mockDo.backing.close();
+
+  // 2. Node server runPruneAndCleanup() isolates single-key failures without throwing and logs audio_cleanup_error.
+  const dir = tempDir(t);
+  const logs = [];
+  let nodeNow = 1_700_000_000_000;
+  const fsBacking = createFsAudioStore(path.join(dir, 'node-audio'));
+  let nodeFailKey = '';
+  const flakyNodeAudio = {
+    kind: 'fs',
+    put: (k, v, o) => fsBacking.put(k, v, o),
+    get: (k) => fsBacking.get(k),
+    async delete(k) {
+      if (k === nodeFailKey) throw new Error('disk busy secret-tok');
+      return fsBacking.delete(k);
+    },
+  };
+  const srv = createNodeServer({
+    dbPath: path.join(dir, 'node.sqlite'),
+    audioStore: flakyNodeAudio,
+    now: () => nodeNow,
+    logFn: (e) => logs.push(e),
+  });
+  t.after(async () => {
+    try { await srv.close(); } catch {}
+  });
+  const na = srv.domain.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const nb = srv.domain.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123' });
+  srv.domain.addContact(na.id, nb.id, 'Bob', { setDefault: true });
+  const nk1 = buildAudioKey(na.id, 'node-1', 'mp3');
+  const nk2 = buildAudioKey(na.id, 'node-2', 'mp3');
+  await fsBacking.put(nk1, makeMp3Bytes(32), { contentType: 'audio/mpeg' });
+  await fsBacking.put(nk2, makeMp3Bytes(32), { contentType: 'audio/mpeg' });
+  for (const k of [nk1, nk2]) {
+    srv.domain.saveDraft(na.id, { kind: 'voice_memo', audioKey: k, audioMime: 'audio/mpeg', recipientId: nb.id, mode: 'web' });
+    const dr = srv.domain.getDraft(na.id);
+    const mid = srv.domain.deliverDraft(na.id, { mode: 'web', draftId: dr.id, revision: dr.revision, nonce: dr.nonce }).messageId;
+    srv.domain.acknowledgeMessageById(nb.id, mid);
+  }
+  nodeNow += 100 * 86_400_000;
+  nodeFailKey = nk1;
+  const run1 = await srv.runPruneAndCleanup();
+  assert.deepEqual(run1.cleanup.deleted, [nk2]);
+  assert.equal(run1.cleanup.failed.length, 1);
+  assert.equal(run1.cleanup.failed[0].audioKey, nk1);
+  assert.ok(logs.some((e) => e.event === 'audio_cleanup_error' && e.audioKey === nk1));
+  assert.ok(await fsBacking.get(nk1));
+  assert.equal(await fsBacking.get(nk2), null);
+
+  nodeFailKey = '';
+  const run2 = await srv.runPruneAndCleanup();
+  assert.deepEqual(run2.cleanup.deleted, [nk1]);
+  assert.equal(run2.cleanup.remaining, 0);
+  assert.equal(await fsBacking.get(nk1), null);
+
+  // 3. CLI prune WITHOUT audioDir exits non-zero and preserves queue; WITH audioDir deletes file & empties queue.
+  const cliDb = path.join(dir, 'cli.sqlite');
+  const cliAudioDir = path.join(dir, 'cli-audio');
+  const cliStore = openSqliteStore(cliDb);
+  let cliNow = Date.now() - 120 * 86_400_000;
+  const cliDomain = createDomain(cliStore, { now: () => cliNow });
+  const ca = cliDomain.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const cb = cliDomain.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123' });
+  cliDomain.addContact(ca.id, cb.id, 'Bob', { setDefault: true });
+  const ck = buildAudioKey(ca.id, 'cli-1', 'mp3');
+  const cliAudio = createFsAudioStore(cliAudioDir);
+  await cliAudio.put(ck, makeMp3Bytes(32), { contentType: 'audio/mpeg' });
+  cliDomain.saveDraft(ca.id, { kind: 'voice_memo', audioKey: ck, audioMime: 'audio/mpeg', recipientId: cb.id, mode: 'web' });
+  const cdr = cliDomain.getDraft(ca.id);
+  const cmid = cliDomain.deliverDraft(ca.id, { mode: 'web', draftId: cdr.id, revision: cdr.revision, nonce: cdr.nonce }).messageId;
+  cliDomain.acknowledgeMessageById(cb.id, cmid);
+  cliStore.close();
+
+  const cliPath = path.resolve(process.cwd(), 'src/server/cli.mjs');
+  const withoutDir = spawnSync(process.execPath, [cliPath, 'prune', cliDb], { encoding: 'utf8' });
+  assert.equal(withoutDir.status, 1);
+  const out1 = JSON.parse(withoutDir.stdout);
+  assert.equal(out1.ok, false);
+  assert.equal(out1.error, 'audio_dir_required_for_pending_cleanup');
+  assert.deepEqual(out1.pendingAudioCleanup, [ck]);
+  assert.ok(await cliAudio.get(ck));
+
+  const withDir = spawnSync(process.execPath, [cliPath, 'prune', cliDb, cliAudioDir], { encoding: 'utf8' });
+  assert.equal(withDir.status, 0);
+  const out2 = JSON.parse(withDir.stdout);
+  assert.equal(out2.ok, true);
+  assert.deepEqual(out2.cleanup.deleted, [ck]);
+  assert.equal(out2.cleanup.remaining, 0);
+  assert.equal(await cliAudio.get(ck), null);
+});
+
+test('CodeRabbit 5111722112: ASK cancel/replace deletes draft audio immediately while preserving delivered audio and retrying storage failures', async (t) => {
+  const dir = tempDir(t);
+  let nowMs = 1_700_000_000_000;
+  const pki = createTestAskPki({ nowMs });
+  const skillId = 'amzn1.ask.skill.draft-cleanup';
+  const fsBacking = createFsAudioStore(path.join(dir, 'audio'));
+  let failDeleteKey = '';
+  const flakyAudio = {
+    kind: 'fs',
+    put: (k, v, o) => fsBacking.put(k, v, o),
+    get: (k) => fsBacking.get(k),
+    async delete(k) {
+      if (k === failDeleteKey) throw new Error('transient delete error');
+      return fsBacking.delete(k);
+    },
+  };
+  const srv = createNodeServer({
+    dbPath: path.join(dir, 'qk.sqlite'),
+    audioStore: flakyAudio,
+    audioSigningSecret: 'draft-cleanup-hmac-secret-123456',
+    publicOrigin: 'https://edge.example.invalid',
+    allowedSkillIds: [skillId],
+    askVerifierOpts: { fetchCertChain: async () => pki.validChainPem, rootCerts: [pki.rootPem] },
+    now: () => nowMs,
+    logFn: () => {},
+  });
+  const addr = await srv.listen();
+  t.after(async () => {
+    try { await srv.close(); } catch {}
+  });
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  const alice = srv.domain.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const bob = srv.domain.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123' });
+  srv.domain.addContact(alice.id, bob.id, 'Bob', { setDefault: true });
+  const client = { clientId: 'alexa-test', redirectUri: 'https://layla.amazon.com/api/skill/link/TEST' };
+  const tokA = srv.domain.exchangeOAuthCode({ code: srv.domain.createOAuthCode({ principalId: alice.id, ...client }), ...client }).access_token;
+
+  const makeAsk = (req, withApl = true) => ({
+    version: '1.0',
+    session: { sessionId: 'dc-sess', application: { applicationId: skillId }, user: { userId: 'ua', accessToken: tokA } },
+    context: {
+      System: {
+        application: { applicationId: skillId },
+        user: { userId: 'ua', accessToken: tokA },
+        device: { supportedInterfaces: withApl ? { 'Alexa.Presentation.APL': {} } : {} },
+      },
+    },
+    request: { timestamp: new Date(nowMs).toISOString(), ...req },
+  });
+
+  async function stageMemo(tag) {
+    const key = buildAudioKey(alice.id, tag, 'mp3');
+    await fsBacking.put(key, makeMp3Bytes(40), { contentType: 'audio/mpeg' });
+    const draft = srv.domain.saveDraft(alice.id, { kind: 'voice_memo', audioKey: key, audioMime: 'audio/mpeg', recipientId: bob.id, mode: 'voice', sessionId: 'dc-sess' });
+    return { key, draft };
+  }
+
+  // 1. LaunchRequest preserves draft audio blob.
+  const m1 = await stageMemo('m-keep-launch');
+  await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'LaunchRequest', requestId: 'dc-1' }));
+  assert.ok(await fsBacking.get(m1.key));
+
+  // 2. AMAZON.CancelIntent deletes draft audio immediately.
+  const cancelRes = await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'IntentRequest', requestId: 'dc-2', intent: { name: 'AMAZON.CancelIntent', slots: {} } }));
+  assert.equal(cancelRes.status, 200);
+  assert.equal(await fsBacking.get(m1.key), null);
+  assert.equal(srv.domain.listPendingAudioCleanup().length, 0);
+
+  // 3. DictateIntent replacing voice memo deletes old blob immediately.
+  const m2 = await stageMemo('m-replace-dictate');
+  await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'IntentRequest', requestId: 'dc-3', intent: { name: 'DictateIntent', slots: { note: { value: 'Hello Bob' } } } }));
+  assert.equal(await fsBacking.get(m2.key), null);
+  assert.equal(srv.domain.listPendingAudioCleanup().length, 0);
+
+  // 4. APL review replacing voice memo deletes old blob immediately.
+  const m3 = await stageMemo('m-replace-apl');
+  await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'Alexa.Presentation.APL.UserEvent', requestId: 'dc-4', arguments: ['review'], components: { draftText: { value: 'Typed replacement' } } }));
+  assert.equal(await fsBacking.get(m3.key), null);
+
+  // 5. APL cancel deletes draft audio immediately.
+  const m4 = await stageMemo('m-apl-cancel');
+  await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'Alexa.Presentation.APL.UserEvent', requestId: 'dc-5', arguments: ['cancel'] }));
+  assert.equal(await fsBacking.get(m4.key), null);
+
+  // 6. APL deliver preserves delivered message blob!
+  const m5 = await stageMemo('m-deliver');
+  const delRes = await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'Alexa.Presentation.APL.UserEvent', requestId: 'dc-6', arguments: ['deliver', m5.draft.id, String(m5.draft.revision), m5.draft.nonce] }));
+  assert.equal(delRes.status, 200);
+  assert.ok(await fsBacking.get(m5.key));
+  assert.equal(srv.domain.getInbox(bob.id).length, 1);
+
+  // 7. Transient delete failure during ASK cancel still returns 200 and leaves key durably queued until drainAudioCleanup succeeds.
+  const m6 = await stageMemo('m-fail-cancel');
+  failDeleteKey = m6.key;
+  const failRes = await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'IntentRequest', requestId: 'dc-7', intent: { name: 'AMAZON.CancelIntent', slots: {} } }));
+  assert.equal(failRes.status, 200);
+  assert.ok(await fsBacking.get(m6.key));
+  assert.deepEqual(srv.domain.listPendingAudioCleanup().map((r) => r.audioKey), [m6.key]);
+
+  failDeleteKey = '';
+  const drained = await srv.domain.drainAudioCleanup(flakyAudio);
+  assert.deepEqual(drained.deleted, [m6.key]);
+  assert.equal(drained.remaining, 0);
+  assert.equal(await fsBacking.get(m6.key), null);
 });

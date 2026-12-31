@@ -74,7 +74,7 @@ function buildAudioPlayDirective(msg, url, displayName, offsetMs = 0) {
  * otherwise account-level token from the active Amazon Household adult account).
  * @param {any} envelope
  */
-function extractOAuthInfo(envelope) {
+export function extractOAuthInfo(envelope) {
   const personToken = envelope?.context?.System?.person?.accessToken;
   if (typeof personToken === 'string' && personToken.length > 0) {
     return { token: personToken, isAccountLevel: false };
