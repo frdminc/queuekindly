@@ -106,6 +106,17 @@ async function readBoundedJson(request, maxBytes) {
   }
 }
 
+/**
+ * Redact token fields from an indicator target before returning via admin/CLI outputs.
+ * @param {any} target
+ */
+function redactIndicatorTarget(target) {
+  const cfg = target?.config && typeof target.config === 'object' ? { ...target.config } : {};
+  if (Object.hasOwn(cfg, 'token')) cfg.token = '[REDACTED]';
+  if (Object.hasOwn(cfg, 'authToken')) cfg.authToken = '[REDACTED]';
+  return { ...target, config: cfg };
+}
+
 /** @param {number} status @param {any} body */
 function noStoreJson(status, body) {
   return Response.json(body, {
@@ -234,6 +245,44 @@ export class QueueKindlyVault {
           const result = this.app.domain.deletePrincipal(user.id);
           const cleanup = await this.app.domain.drainAudioCleanup(this.audioStore, { redactSecrets });
           return noStoreJson(200, { ok: true, action: 'delete_user', handle: user.handle, ...result, cleanup });
+        }
+        if (action === 'upsert_indicator_target') {
+          const user = this.app.domain.getPrincipalByHandle(String(body.handle ?? ''));
+          if (!user) return noStoreJson(404, { ok: false, error: 'principal_not_found' });
+          const id = this.app.domain.upsertIndicatorTarget(user.id, {
+            id: typeof body.id === 'string' && body.id.length > 0 ? body.id : undefined,
+            adapter: body.adapter,
+            targetName: body.targetName,
+            config: body.config,
+            enabled: body.enabled,
+          });
+          const pending = this.store.get(
+            `SELECT 1 AS ok FROM indicator_outbox WHERE principal_id = ? AND status = 'pending' LIMIT 1`,
+            [user.id],
+          );
+          if (pending) {
+            await this.ctx.storage.setAlarm(this.now() + 250);
+          }
+          return noStoreJson(200, {
+            ok: true,
+            action: 'upsert_indicator_target',
+            id,
+            handle: user.handle,
+            adapter: body.adapter,
+            targetName: body.targetName,
+            enabled: body.enabled !== false,
+          });
+        }
+        if (action === 'list_indicator_targets') {
+          const user = this.app.domain.getPrincipalByHandle(String(body.handle ?? ''));
+          if (!user) return noStoreJson(404, { ok: false, error: 'principal_not_found' });
+          const targets = this.app.domain.listIndicatorTargets(user.id).map(redactIndicatorTarget);
+          return noStoreJson(200, {
+            ok: true,
+            action: 'list_indicator_targets',
+            handle: user.handle,
+            targets,
+          });
         }
         if (action === 'import_encrypted') {
           if (!this.env.BACKUP_PASSPHRASE) {

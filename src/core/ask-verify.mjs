@@ -129,6 +129,22 @@ function loadTrustedRoots(pems) {
 }
 
 /**
+ * Parse X509Certificate validity boundary in milliseconds across Node.js and Cloudflare workerd
+ * (workerd omits validFromDate/validToDate getters and exposes only validFrom/validTo strings).
+ * @param {any} cert
+ * @param {'from' | 'to'} which
+ * @returns {number}
+ */
+export function parseCertBoundaryMs(cert, which) {
+  const dateObj = which === 'from' ? cert?.validFromDate : cert?.validToDate;
+  if (dateObj instanceof Date) {
+    return dateObj.getTime();
+  }
+  const raw = which === 'from' ? cert?.validFrom : cert?.validTo;
+  return typeof raw === 'string' ? Date.parse(raw) : NaN;
+}
+
+/**
  * Verify the full X.509 certificate chain for an Alexa request.
  * @param {string} pemText
  * @param {{ nowMs?: number, rootCerts?: readonly string[] }} [opts]
@@ -144,8 +160,8 @@ export function verifyCertChain(pemText, opts = {}) {
   const rootFingerprints = new Set(roots.map((r) => r.fingerprint256));
 
   for (const cert of certs) {
-    const validFrom = cert.validFromDate.getTime();
-    const validTo = cert.validToDate.getTime();
+    const validFrom = parseCertBoundaryMs(cert, 'from');
+    const validTo = parseCertBoundaryMs(cert, 'to');
     if (!Number.isFinite(validFrom) || !Number.isFinite(validTo) || nowMs < validFrom || nowMs > validTo) {
       throw new AskVerificationError('cert_expired', 'Certificate in chain is expired or not yet valid.');
     }
@@ -174,7 +190,7 @@ export function verifyCertChain(pemText, opts = {}) {
   } else {
     for (const root of roots) {
       if (!root.ca) continue;
-      if (nowMs < root.validFromDate.getTime() || nowMs > root.validToDate.getTime()) continue;
+      if (nowMs < parseCertBoundaryMs(root, 'from') || nowMs > parseCertBoundaryMs(root, 'to')) continue;
       if (top.checkIssued(root) && top.verify(root.publicKey)) {
         anchored = true;
         break;
@@ -187,7 +203,7 @@ export function verifyCertChain(pemText, opts = {}) {
 
   return {
     publicKey: leaf.publicKey,
-    validToMs: leaf.validToDate.getTime(),
+    validToMs: parseCertBoundaryMs(leaf, 'to'),
     fingerprint256: leaf.fingerprint256,
   };
 }

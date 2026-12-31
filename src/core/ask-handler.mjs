@@ -278,9 +278,15 @@ function buildAplDirective(domain, principal, view, opts) {
       items: [
         makeButton('Send a note', ['compose']),
         makeButton('Read messages', ['read']),
+        ...(draft ? [makeButton('Review draft', ['review_draft'])] : []),
       ],
     });
   }
+
+  const includeRecipient = effectiveView === 'compose' || effectiveView === 'review';
+  const includeDraft =
+    effectiveView === 'review' || (effectiveView === 'compose' && draft?.kind !== 'voice_memo');
+  const includeRead = effectiveView === 'read' && Boolean(opts.message);
 
   return {
     type: 'Alexa.Presentation.APL.RenderDocument',
@@ -321,25 +327,32 @@ function buildAplDirective(domain, principal, view, opts) {
         accountBanner: `Signed in as ${principal.displayName}`,
         statusBanner: opts.statusBanner ?? '',
         waitingText: `${pending.length} waiting`,
-        recipientHeading:
-          draft?.kind === 'voice_memo'
-            ? `Voice memo to ${recipientLabel}${formatDuration(draft.audioDurationMs) ? ` (${formatDuration(draft.audioDurationMs)})` : ''}`
-            : `Note to ${recipientLabel}`,
-        senderHeading: opts.message
-          ? opts.message.kind === 'voice_memo'
-            ? `From ${opts.message.fromLabel} (Voice memo${formatDuration(opts.message.audioDurationMs) ? `, ${formatDuration(opts.message.audioDurationMs)}` : ''})`
-            : `From ${opts.message.fromLabel}`
+        recipientHeading: includeRecipient
+          ? effectiveView === 'review'
+            ? (draft?.kind === 'voice_memo'
+                ? `Voice memo to ${recipientLabel}${formatDuration(draft.audioDurationMs) ? ` (${formatDuration(draft.audioDurationMs)})` : ''}`
+                : `Note to ${recipientLabel}`) + (draft?.urgent ? ' (URGENT)' : '')
+            : `Note to ${recipientLabel}`
           : '',
-        draftText:
-          draft?.kind === 'voice_memo'
+        senderHeading: includeRead
+          ? (opts.message.kind === 'voice_memo'
+              ? `From ${opts.message.fromLabel} (Voice memo${formatDuration(opts.message.audioDurationMs) ? `, ${formatDuration(opts.message.audioDurationMs)}` : ''})`
+              : `From ${opts.message.fromLabel}`) + (opts.message.urgent ? ' (URGENT)' : '')
+          : '',
+        draftText: includeDraft
+          ? draft?.kind === 'voice_memo'
             ? draft.text || 'Voice memo ready to deliver.'
-            : draft?.text ?? '',
-        messageText:
-          opts.message?.kind === 'voice_memo'
+            : draft?.text ?? ''
+          : '',
+        messageText: includeRead
+          ? opts.message?.kind === 'voice_memo'
             ? opts.message.transcript ||
               opts.message.text ||
-              'Voice memo — open web inbox or say Listen to letters to play.'
-            : opts.message?.text ?? '',
+              (opts.canPlayMemo
+                ? 'Voice memo — tap Play memo to listen.'
+                : 'Voice memo — open web inbox or say Listen to letters to play.')
+            : opts.message?.text ?? ''
+          : '',
       },
     },
   };
@@ -506,6 +519,13 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
         case 'compose':
           reply = buildResponse('', { visual: apl('compose') });
           break;
+        case 'review_draft': {
+          const renewed = domain.reviewExistingDraft(principal.id, { mode: 'touch', sessionId });
+          reply = renewed
+            ? buildResponse('', { visual: apl('review', { draft: renewed, statusBanner: 'Review before delivering.' }) })
+            : buildResponse('', { visual: apl('home', { statusBanner: 'No draft.' }) });
+          break;
+        }
         case 'review': {
           const text = validateMessageText(readComponentText(req.components, 'draftText'));
           if (!text) {

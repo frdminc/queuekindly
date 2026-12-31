@@ -128,6 +128,12 @@ footer {
   color: var(--muted);
 }
 footer a { color: #93c5fd; }
+.row-between { justify-content: space-between; }
+.mt-8 { margin-top: 8px; }
+.mt-10 { margin-top: 10px; }
+.mt-12 { margin-top: 12px; }
+.mt-16 { margin-top: 16px; }
+.m-0 { margin: 0; }
 .hidden { display: none; }
 `.trim() + '\n';
 
@@ -215,7 +221,14 @@ export const APP_JS = `
     var recSelect = document.getElementById('recipient');
     var prevVal = recSelect.value;
     clearEl(recSelect);
-    if (data.contacts.length > 1) {
+    if (data.contacts.length === 0) {
+      var noOpt = document.createElement('option');
+      noOpt.value = '';
+      noOpt.textContent = 'No contacts linked yet';
+      noOpt.disabled = true;
+      noOpt.selected = true;
+      recSelect.appendChild(noOpt);
+    } else if (data.contacts.length > 1) {
       var allOpt = document.createElement('option');
       allOpt.value = 'all';
       allOpt.textContent = 'All household contacts (Queued Announce — ' + data.contacts.length + ')';
@@ -230,6 +243,21 @@ export const APP_JS = `
         opt.selected = true;
       }
       recSelect.appendChild(opt);
+    });
+
+    var defSelect = document.getElementById('default-recipient');
+    clearEl(defSelect);
+    var noneOpt = document.createElement('option');
+    noneOpt.value = '';
+    noneOpt.textContent = '(None)';
+    if (!data.principal.defaultRecipientId) noneOpt.selected = true;
+    defSelect.appendChild(noneOpt);
+    data.contacts.forEach(function (c) {
+      var dOpt = document.createElement('option');
+      dOpt.value = c.id;
+      dOpt.textContent = c.label;
+      if (c.id === data.principal.defaultRecipientId) dOpt.selected = true;
+      defSelect.appendChild(dOpt);
     });
 
     currentDraft = data.draft;
@@ -468,9 +496,19 @@ export const APP_JS = `
       focusMode: document.getElementById('focus-mode').checked,
       urgentOptIn: document.getElementById('urgent-opt-in').checked,
       urgentMaxPerHour: Number(document.getElementById('urgent-max').value),
-      requireTouchConfirm: document.getElementById('touch-only').checked
+      requireTouchConfirm: document.getElementById('touch-only').checked,
+      defaultRecipientId: document.getElementById('default-recipient').value || null
     })
       .then(function () { setStatus('Settings saved.'); return refresh(); })
+      .catch(function (err) { setStatus(err.message); });
+  });
+
+  document.getElementById('revoke-alexa-btn').addEventListener('click', function () {
+    api('POST', '/api/alexa/revoke', {})
+      .then(function (res) {
+        setStatus('Unlinked Alexa access (' + res.revokedTokens + ' token(s), ' + res.revokedLinks + ' link(s) revoked).');
+        return refresh();
+      })
       .catch(function (err) { setStatus(err.message); });
   });
 
@@ -654,9 +692,9 @@ export function renderLoginPage(opts) {
           <input type="hidden" name="next" value="${escapeXml(opts.nextPath || '/')}">
           <label for="handle">Account handle</label>
           <input id="handle" name="handle" type="text" autocomplete="username" required>
-          <label for="password" style="margin-top:12px">Password</label>
+          <label for="password" class="mt-12">Password</label>
           <input id="password" name="password" type="password" autocomplete="current-password" required>
-          <div style="margin-top:16px">
+          <div class="mt-16">
             <button type="submit">Sign in</button>
           </div>
         </form>
@@ -681,7 +719,7 @@ export function renderOAuthConsentPage(opts) {
         <h2>Link Alexa account</h2>
         <p>Allow <strong>${escapeXml(opts.clientId)}</strong> to access ${escapeXml(opts.displayName)} as <strong>${escapeXml(opts.principalDisplayName)}</strong>.</p>
         <p class="meta">Amazon Household tip: verify this matches the active adult account in your Alexa app before linking.</p>
-        <form method="post" action="/oauth/authorize" class="row" style="margin-top:16px">
+        <form method="post" action="/oauth/authorize" class="row mt-16">
           <input type="hidden" name="csrf" value="${escapeXml(opts.csrfToken)}">
           <input type="hidden" name="response_type" value="code">
           <input type="hidden" name="client_id" value="${escapeXml(opts.clientId)}">
@@ -809,11 +847,11 @@ export function renderAppPage(opts) {
           <form id="review-form">
             <label for="recipient">To</label>
             <select id="recipient" required></select>
-            <label for="note-text" style="margin-top:12px">Message (1–500 characters)</label>
+            <label for="note-text" class="mt-12">Message (1–500 characters)</label>
             <textarea id="note-text" maxlength="500" placeholder="Write a quiet note..." required></textarea>
             <div class="checkbox-row">
               <input id="note-urgent" type="checkbox">
-              <label for="note-urgent" style="margin:0">Mark urgent (only works if recipient opted in)</label>
+              <label for="note-urgent" class="m-0">Mark urgent (only works if recipient opted in)</label>
             </div>
             <button type="submit">Review</button>
           </form>
@@ -824,12 +862,12 @@ export function renderAppPage(opts) {
               <button id="record-btn" type="button">Record voice memo</button>
               <button id="stop-btn" type="button" class="danger hidden">Stop recording</button>
             </div>
-            <label for="voice-file" style="margin-top:12px">Attach audio (.mp3, .m4a, .webm, .ogg, .wav — up to 2 MB)</label>
+            <label for="voice-file" class="mt-12">Attach audio (.mp3, .m4a, .webm, .ogg, .wav — up to 2 MB)</label>
             <input id="voice-file" class="file-input" type="file" accept="audio/mpeg,audio/mp4,audio/webm,audio/ogg,audio/wav,.mp3,.m4a,.webm,.ogg,.wav">
-            <label for="voice-caption" style="margin-top:8px">Optional short caption</label>
+            <label for="voice-caption" class="mt-8">Optional short caption</label>
             <input id="voice-caption" type="text" maxlength="500" placeholder="Optional caption for silent reading">
             <audio id="voice-preview" controls preload="metadata" class="hidden"></audio>
-            <div style="margin-top:10px">
+            <div class="mt-10">
               <button id="voice-review-btn" type="button" disabled>Review voice memo</button>
             </div>
           </div>
@@ -850,7 +888,7 @@ export function renderAppPage(opts) {
       </section>
 
       <section class="card">
-        <div class="row" style="justify-content:space-between">
+        <div class="row row-between">
           <h2>2. Waiting messages</h2>
           <span id="waiting-count" class="badge">0 waiting</span>
         </div>
@@ -861,31 +899,34 @@ export function renderAppPage(opts) {
       <section class="card">
         <details>
           <summary>History (acknowledged notes)</summary>
-          <div id="history-list" style="margin-top:10px"></div>
+          <div id="history-list" class="mt-10"></div>
         </details>
       </section>
 
       <section class="card">
         <details>
           <summary>Settings &amp; Export</summary>
-          <form id="settings-form" style="margin-top:10px">
+          <form id="settings-form" class="mt-10">
             <div class="checkbox-row">
               <input id="focus-mode" type="checkbox">
-              <label for="focus-mode" style="margin:0">Focus mode (keep indicator lamp off while preserving messages)</label>
+              <label for="focus-mode" class="m-0">Focus mode (keep indicator lamp off while preserving messages)</label>
             </div>
             <div class="checkbox-row">
               <input id="urgent-opt-in" type="checkbox">
-              <label for="urgent-opt-in" style="margin:0">Allow opted-in urgent alerts to light magenta</label>
+              <label for="urgent-opt-in" class="m-0">Allow opted-in urgent alerts to light magenta</label>
             </div>
             <label for="urgent-max">Urgent limit per sender per hour</label>
             <input id="urgent-max" type="number" min="1" max="20" value="2">
             <div class="checkbox-row">
               <input id="touch-only" type="checkbox">
-              <label for="touch-only" style="margin:0">Require touch or web confirmation to Deliver (blocks voice Deliver)</label>
+              <label for="touch-only" class="m-0">Require touch or web confirmation to Deliver (blocks voice Deliver)</label>
             </div>
-            <div class="row" style="margin-top:12px">
+            <label for="default-recipient" class="mt-12">Default recipient (for voice &amp; Echo Show)</label>
+            <select id="default-recipient"></select>
+            <div class="row mt-12">
               <button type="submit">Save settings</button>
               <a class="btn secondary" href="/api/export">Export JSON</a>
+              <button id="revoke-alexa-btn" type="button" class="danger">Unlink Alexa devices</button>
             </div>
           </form>
         </details>

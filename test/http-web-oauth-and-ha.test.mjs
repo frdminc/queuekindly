@@ -859,3 +859,192 @@ test('CodeRabbit 5111722105: Cloudflare DO /__admin/op is 404 by default, enforc
   );
   mockDo.backing.close();
 });
+
+test('Web CSP inline-style removal, defaultRecipientId, /api/alexa/revoke, indicator target sync, DO admin & CLI redaction', async (t) => {
+  const dir = tempDir(t);
+  const dbPath = path.join(dir, 'qk.sqlite');
+  const nowMs = Date.now();
+  const pki = createTestAskPki({ nowMs });
+  const skillId = 'amzn1.ask.skill.parity-test';
+  const redirectUri = 'https://layla.amazon.com/api/skill/link/PARITY';
+  const oauthClient = { clientId: 'alexa-parity', clientSecret: 'parity-secret-1234', redirectUris: [redirectUri] };
+
+  const srv = createNodeServer({
+    dbPath,
+    host: '127.0.0.1',
+    port: 0,
+    displayName: 'Queue Kindly',
+    allowedSkillIds: [skillId],
+    oauthClients: [oauthClient],
+    cookieSecure: false,
+    askVerifierOpts: {
+      fetchCertChain: async () => pki.validChainPem,
+      rootCerts: [pki.rootPem],
+    },
+    now: () => nowMs,
+    logFn: () => {},
+  });
+  const alice = srv.domain.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const bob = srv.domain.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123' });
+  srv.domain.addContact(alice.id, bob.id, 'Bob', { setDefault: true });
+
+  const addr = await srv.listen();
+  t.after(async () => {
+    try { await srv.close(); } catch {}
+  });
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  // Zero inline style="..." attributes on public and authenticated HTML pages (style-src 'self').
+  for (const p of ['/login', '/privacy', '/terms']) {
+    const html = await (await fetch(`${base}${p}`)).text();
+    assert.doesNotMatch(html, /\sstyle="/i, `Found inline style on ${p}`);
+  }
+  const loginRes = await fetch(`${base}/login`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ handle: 'alice', password: 'alice-password-123', next: '/' }),
+  });
+  const cookie = loginRes.headers.get('set-cookie').split(';')[0];
+  const homeHtml = await (await fetch(`${base}/`, { headers: { Cookie: cookie } })).text();
+  assert.doesNotMatch(homeHtml, /\sstyle="/i, 'Found inline style on /');
+  assert.match(homeHtml, /id="default-recipient"/);
+  assert.match(homeHtml, /id="revoke-alexa-btn"/);
+  const oauthHtml = await (
+    await fetch(
+      `${base}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(oauthClient.clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=s1`,
+      { headers: { Cookie: cookie } },
+    )
+  ).text();
+  assert.doesNotMatch(oauthHtml, /\sstyle="/i, 'Found inline style on /oauth/authorize');
+  const csrf = homeHtml.match(/meta name="csrf-token" content="([^"]+)"/)[1];
+
+  // Settings API updates and clears defaultRecipientId.
+  const clr = await fetch(`${base}/api/settings`, {
+    method: 'POST',
+    headers: { Cookie: cookie, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ defaultRecipientId: null }),
+  });
+  assert.equal(clr.status, 200);
+  assert.equal((await clr.json()).principal.defaultRecipientId, null);
+  const setBack = await fetch(`${base}/api/settings`, {
+    method: 'POST',
+    headers: { Cookie: cookie, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ defaultRecipientId: bob.id }),
+  });
+  assert.equal(setBack.status, 200);
+  assert.equal((await setBack.json()).principal.defaultRecipientId, bob.id);
+
+  // /api/alexa/revoke enforces CSRF and immediately invalidates OAuth token on /alexa.
+  const code = srv.domain.createOAuthCode({ principalId: alice.id, clientId: oauthClient.clientId, redirectUri });
+  const { access_token: tok } = srv.domain.exchangeOAuthCode({ code, clientId: oauthClient.clientId, redirectUri });
+  srv.domain.bindAlexaUser('amzn1.ask.account.ALICE', alice.id);
+
+  const noCsrfRev = await fetch(`${base}/api/alexa/revoke`, { method: 'POST', headers: { Cookie: cookie } });
+  assert.equal(noCsrfRev.status, 403);
+
+  const revRes = await fetch(`${base}/api/alexa/revoke`, {
+    method: 'POST',
+    headers: { Cookie: cookie, 'X-CSRF-Token': csrf },
+  });
+  assert.equal(revRes.status, 200);
+  const revJson = await revRes.json();
+  assert.equal(revJson.ok, true);
+  assert.equal(revJson.revokedTokens >= 1, true);
+  assert.equal(revJson.revokedLinks, 1);
+
+  const askBody = JSON.stringify({
+    version: '1.0',
+    session: { sessionId: 's-rev', application: { applicationId: skillId }, user: { userId: 'amzn1.ask.account.ALICE', accessToken: tok } },
+    context: { System: { application: { applicationId: skillId }, user: { userId: 'amzn1.ask.account.ALICE', accessToken: tok } } },
+    request: { type: 'LaunchRequest', requestId: 'r-rev', timestamp: new Date(nowMs).toISOString() },
+  });
+  const askRes = await fetch(`${base}/alexa`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      SignatureCertChainUrl: 'https://s3.amazonaws.com/echo.api/echo-api-cert-parity.pem',
+      'Signature-256': pki.signBody(askBody),
+    },
+    body: askBody,
+  });
+  assert.equal(askRes.status, 200);
+  assert.equal((await askRes.json()).response.card?.type, 'LinkAccount');
+
+  // upsertIndicatorTarget validates targetName/config and immediately enqueues sync outbox when unread exists.
+  assert.throws(() => srv.domain.upsertIndicatorTarget(bob.id, { adapter: 'mock', targetName: 'bad\nname' }), /Target name/);
+  assert.throws(() => srv.domain.upsertIndicatorTarget(bob.id, { adapter: 'mock', targetName: 'ok', config: /** @type {any} */ ([]) }), /plain object/);
+  srv.domain.saveDraft(alice.id, { text: 'Waiting before lamp attached', mode: 'web' });
+  const dr = srv.domain.getDraft(alice.id);
+  srv.domain.deliverDraft(alice.id, { mode: 'web', draftId: dr.id, revision: dr.revision, nonce: dr.nonce });
+  const mockTargetId = srv.domain.upsertIndicatorTarget(bob.id, { adapter: 'mock', targetName: 'kitchen-flex' });
+  assert.equal(srv.domain.getIndicatorState(bob.id).deliveredState, 'unknown');
+  const tState = srv.store.get(`SELECT delivered_state FROM indicator_target_state WHERE target_id = ?`, [mockTargetId]);
+  assert.equal(tState.delivered_state, 'unknown');
+  const pendingOutbox = srv.store.get(
+    `SELECT desired_state, status FROM indicator_outbox WHERE principal_id = ? AND status = 'pending' LIMIT 1`,
+    [bob.id],
+  );
+  assert.equal(pendingOutbox.desired_state, 'yellow');
+
+  // DO /__admin/op upsert_indicator_target + redacted list_indicator_targets schedules alarm.
+  const mockDo = createMockDoCtx();
+  const adminToken = 'b'.repeat(40);
+  const env = { SKILL_DISPLAY_NAME: 'Queue Kindly', ADMIN_TOKEN: adminToken };
+  const vault = new QueueKindlyVault(mockDo.ctx, env);
+  env.VAULT = { idFromName: () => 'primary', get: () => vault };
+  const adminCall = (payload) =>
+    workerDefault.fetch(
+      new Request('https://edge.example.invalid/__admin/op', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+      env,
+    );
+  await adminCall({ action: 'create_user', handle: 'sender', displayName: 'Sender', password: 'sender-password-123' });
+  await adminCall({ action: 'create_user', handle: 'lampuser', displayName: 'Lamp User', password: 'lamp-password-123' });
+  await adminCall({ action: 'link_contact', ownerHandle: 'sender', contactHandle: 'lampuser', label: 'Lamp', setDefault: true });
+  const sRow = vault.app.domain.getPrincipalByHandle('sender');
+  vault.app.domain.saveDraft(sRow.id, { text: 'Unread for lamp', mode: 'web' });
+  const sDraft = vault.app.domain.getDraft(sRow.id);
+  vault.app.domain.deliverDraft(sRow.id, { mode: 'web', draftId: sDraft.id, revision: sDraft.revision, nonce: sDraft.nonce });
+
+  const secretTok = 'vm-super-secret-token-value';
+  const upRes = await adminCall({
+    action: 'upsert_indicator_target',
+    handle: 'lampuser',
+    adapter: 'voicemonkey',
+    targetName: 'den-lamp',
+    config: { token: secretTok, triggers: { off: 't-off', yellow: 't-yel', urgent: 't-urg' } },
+  });
+  assert.equal(upRes.status, 200);
+  const upText = await upRes.text();
+  assert.doesNotMatch(upText, new RegExp(secretTok));
+  assert.ok(mockDo.getAlarmAt() !== null);
+
+  const lsRes = await adminCall({ action: 'list_indicator_targets', handle: 'lampuser' });
+  assert.equal(lsRes.status, 200);
+  const lsText = await lsRes.text();
+  assert.doesNotMatch(lsText, new RegExp(secretTok));
+  assert.equal(JSON.parse(lsText).targets[0].config.token, '[REDACTED]');
+  mockDo.backing.close();
+
+  // CLI set-indicator (token via QK_INDICATOR_TOKEN env var, never argv) + redacted list-indicators.
+  const cliPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../src/server/cli.mjs');
+  const { execFileSync } = await import('node:child_process');
+  const cliSecret = 'cli-webhook-secret-99999';
+  const setOut = execFileSync(
+    process.execPath,
+    [cliPath, 'set-indicator', dbPath, 'bob', 'webhook', 'hall-flex', JSON.stringify({ url: 'https://hook.example.invalid/qk' })],
+    { encoding: 'utf8', env: { ...process.env, QK_INDICATOR_TOKEN: cliSecret } },
+  );
+  assert.doesNotMatch(setOut, new RegExp(cliSecret));
+  assert.equal(JSON.parse(setOut).ok, true);
+
+  const listOut = execFileSync(process.execPath, [cliPath, 'list-indicators', dbPath, 'bob'], { encoding: 'utf8' });
+  assert.doesNotMatch(listOut, new RegExp(cliSecret));
+  const cliTargets = JSON.parse(listOut).targets;
+  const hall = cliTargets.find((x) => x.targetName === 'hall-flex');
+  assert.equal(hall.config.authToken, '[REDACTED]');
+});

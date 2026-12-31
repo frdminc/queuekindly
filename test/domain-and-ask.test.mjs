@@ -249,3 +249,95 @@ test('requireTouchConfirm, Focus Mode suppression/restore, Urgent opt-in + rate 
   assert.equal(h.domain.getInbox(h.bob.id).length, 1);
   h.store.close();
 });
+
+test('Echo Show APL parity: home Review draft without body leak, silent review_draft UserEvent, URGENT labels, and Play memo prompt', () => {
+  const h = setupHousehold();
+  h.domain.setSettings(h.bob.id, { urgentOptIn: true, urgentMaxPerHour: 2 });
+
+  // No draft -> home omits Review draft button.
+  const homeEmpty = handleAskEnvelope(h.domain, h.env('LaunchRequest', { token: h.tokA, show: true }));
+  assert.doesNotMatch(JSON.stringify(homeEmpty.response.directives[0].document), /Review draft/);
+
+  // Create paused urgent text draft -> home exposes Review draft WITHOUT leaking body.
+  h.domain.saveDraft(h.alice.id, { text: 'Secret draft body', urgent: true, mode: 'voice', sessionId: 'sess-1' });
+  h.domain.invalidateConfirmation(h.alice.id);
+  const homeWithDraft = handleAskEnvelope(h.domain, h.env('LaunchRequest', { token: h.tokA, show: true }));
+  assert.match(JSON.stringify(homeWithDraft.response.directives[0].document), /Review draft/);
+  assert.doesNotMatch(JSON.stringify(homeWithDraft.response.directives[0]), /Secret draft body/);
+
+  // Silent review_draft UserEvent re-arms confirmation for touch Deliver and shows (URGENT).
+  const revText = handleAskEnvelope(
+    h.domain,
+    h.env(null, { token: h.tokA, show: true, args: ['review_draft'] }),
+  );
+  assert.equal(revText.response.outputSpeech, undefined);
+  assert.equal(revText.response.shouldEndSession, undefined);
+  assert.match(revText.response.directives[0].datasources.viewData.recipientHeading, /\(URGENT\)/);
+  assert.equal(revText.response.directives[0].datasources.viewData.draftText, 'Secret draft body');
+  assert.ok(h.domain.getDraft(h.alice.id).confirmedUntil > h.nowRef.t);
+
+  // Deliver urgent text note -> Bob's APL read shows (URGENT).
+  const td = h.domain.getDraft(h.alice.id);
+  handleAskEnvelope(
+    h.domain,
+    h.env(null, { token: h.tokA, show: true, args: ['deliver', td.id, td.revision, td.nonce] }),
+  );
+  const readText = handleAskEnvelope(h.domain, h.env(null, { token: h.tokB, show: true, args: ['read'] }));
+  assert.match(readText.response.directives[0].datasources.viewData.senderHeading, /\(URGENT\)/);
+  h.domain.acknowledgeMessageById(h.bob.id, h.domain.getInbox(h.bob.id)[0].id);
+
+  // Paused voice-memo draft -> silent review_draft re-arms confirmation with (URGENT).
+  const memoKey = `audio/${h.alice.id}/parity-memo.mp3`;
+  h.domain.saveDraft(h.alice.id, {
+    kind: 'voice_memo',
+    audioKey: memoKey,
+    audioMime: 'audio/mpeg',
+    audioDurationMs: 4000,
+    urgent: true,
+    mode: 'web',
+  });
+  h.domain.invalidateConfirmation(h.alice.id);
+  const revMemo = handleAskEnvelope(
+    h.domain,
+    h.env(null, { token: h.tokA, show: true, args: ['review_draft'] }),
+  );
+  assert.equal(revMemo.response.outputSpeech, undefined);
+  assert.equal(revMemo.response.shouldEndSession, undefined);
+  assert.match(revMemo.response.directives[0].datasources.viewData.recipientHeading, /Voice memo to Bob.*\(URGENT\)/);
+  assert.ok(h.domain.getDraft(h.alice.id).confirmedUntil > h.nowRef.t);
+
+  // Deliver voice memo -> Bob's Show WITH AudioPlayer shows 'tap Play memo to listen.' prompt.
+  const md = h.domain.getDraft(h.alice.id);
+  handleAskEnvelope(
+    h.domain,
+    h.env(null, { token: h.tokA, show: true, args: ['deliver', md.id, md.revision, md.nonce] }),
+  );
+  const readEnv = h.env(null, { token: h.tokB, show: true, args: ['read'] });
+  readEnv.context.System.device.supportedInterfaces.AudioPlayer = {};
+  const readMemoPlayable = handleAskEnvelope(h.domain, readEnv, {
+    buildAudioUrl: () => 'https://example.invalid/media/audio/test',
+  });
+  assert.equal(
+    readMemoPlayable.response.directives[0].datasources.viewData.messageText,
+    'Voice memo — tap Play memo to listen.',
+  );
+  assert.match(readMemoPlayable.response.directives[0].datasources.viewData.senderHeading, /\(URGENT\)/);
+
+  // Without AudioPlayer, prompt falls back to web inbox / Listen to letters.
+  const readMemoFallback = handleAskEnvelope(h.domain, h.env(null, { token: h.tokB, show: true, args: ['read'] }));
+  assert.equal(
+    readMemoFallback.response.directives[0].datasources.viewData.messageText,
+    'Voice memo — open web inbox or say Listen to letters to play.',
+  );
+
+  // Empty draft review_draft responds silently with 'No draft.'.
+  h.domain.discardDraft(h.alice.id);
+  const noDraft = handleAskEnvelope(
+    h.domain,
+    h.env(null, { token: h.tokA, show: true, args: ['review_draft'] }),
+  );
+  assert.equal(noDraft.response.outputSpeech, undefined);
+  assert.equal(noDraft.response.shouldEndSession, undefined);
+  assert.equal(noDraft.response.directives[0].datasources.viewData.statusBanner, 'No draft.');
+  h.store.close();
+});

@@ -915,6 +915,11 @@ export function createAppHandler(opts) {
           return jsonRes(200, result);
         }
 
+        if (method === 'POST' && pathname === '/api/alexa/revoke') {
+          const revoked = domain.revokeAlexaAccess(pid);
+          return jsonRes(200, { ok: true, ...revoked });
+        }
+
         return jsonRes(404, { error: 'not_found' });
       }
 

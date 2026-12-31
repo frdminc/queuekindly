@@ -5,6 +5,7 @@ import { DEFAULT_ASK_ROOT_CERTS, parseRootCertsPem } from '../src/core/ask-roots
 import {
   AskVerificationError,
   createCertCache,
+  parseCertBoundaryMs,
   validateCertChainUrl,
   verifyAskRequest,
   verifyCertChain,
@@ -94,6 +95,37 @@ test('Bundled DEFAULT_ASK_ROOT_CERTS provides valid CA anchors for Workers runti
   const parsed = parseRootCertsPem(DEFAULT_ASK_ROOT_CERTS.slice(0, 2).join('\n'));
   assert.equal(parsed.length, 2);
   assert.deepEqual(parseRootCertsPem('not a cert'), []);
+});
+
+test('parseCertBoundaryMs handles both Node Date getters and workerd string-only X509 fields', () => {
+  const fromStr = 'Dec 24 21:35:21 2026 GMT';
+  const toStr = 'Jan 30 21:35:21 2027 GMT';
+  const fromMs = Date.parse(fromStr);
+  const toMs = Date.parse(toStr);
+
+  // Node.js shape (Date getters present)
+  const nodeCert = {
+    validFromDate: new Date(fromMs),
+    validToDate: new Date(toMs),
+    validFrom: fromStr,
+    validTo: toStr,
+  };
+  assert.equal(parseCertBoundaryMs(nodeCert, 'from'), fromMs);
+  assert.equal(parseCertBoundaryMs(nodeCert, 'to'), toMs);
+
+  // Cloudflare workerd shape (validFromDate/validToDate undefined)
+  const workerdCert = {
+    validFromDate: undefined,
+    validToDate: undefined,
+    validFrom: fromStr,
+    validTo: toStr,
+  };
+  assert.equal(parseCertBoundaryMs(workerdCert, 'from'), fromMs);
+  assert.equal(parseCertBoundaryMs(workerdCert, 'to'), toMs);
+
+  // Missing or invalid fields return NaN so verifyCertChain fails closed
+  assert.ok(Number.isNaN(parseCertBoundaryMs({}, 'from')));
+  assert.ok(Number.isNaN(parseCertBoundaryMs({ validFrom: 'not-a-date' }, 'from')));
 });
 
 test('verifyAskRequest accepts valid signed requests and rejects tamper, stale timestamp, wrong skill, empty allowlist', async () => {

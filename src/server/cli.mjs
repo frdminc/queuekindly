@@ -11,15 +11,24 @@ function readStdinTrimmed() {
   return fs.readFileSync(0, 'utf8').trim();
 }
 
+function redactIndicatorTarget(target) {
+  const cfg = target?.config && typeof target.config === 'object' ? { ...target.config } : {};
+  if (Object.hasOwn(cfg, 'token')) cfg.token = '[REDACTED]';
+  if (Object.hasOwn(cfg, 'authToken')) cfg.authToken = '[REDACTED]';
+  return { ...target, config: cfg };
+}
+
 function usage() {
   throw new Error(
     [
       'Usage: node src/server/cli.mjs <command> [args]',
-      'Commands (pass passwords via QK_PASSWORD or stdin; backup passphrase via QK_BACKUP_PASSPHRASE):',
+      'Commands (pass passwords via QK_PASSWORD or stdin; backup passphrase via QK_BACKUP_PASSPHRASE; indicator token via QK_INDICATOR_TOKEN):',
       '  init-db <dbPath>',
       '  create-user <dbPath> <handle> <displayName>',
       '  link-contact <dbPath> <ownerHandle> <contactHandle> <label>',
       '  create-invite <dbPath> <creatorHandle> [maxUses]',
+      '  set-indicator <dbPath> <handle> <adapter> <targetName> [configJson]',
+      '  list-indicators <dbPath> <handle>',
       '  backup <dbPath> <destSqlitePath>',
       '  restore <backupSqlitePath> <destDbPath>',
       '  export-encrypted <dbPath> <destEncJson> [audioDir]',
@@ -83,6 +92,52 @@ switch (cmd) {
       if (!creator) throw new Error('Creator handle not found');
       const invite = domain.createInvite(creator.id, { maxUses: Number(maxUsesRaw ?? 1) });
       console.log(JSON.stringify({ ok: true, ...invite }));
+    } finally {
+      store.close();
+    }
+    break;
+  }
+  case 'set-indicator': {
+    const [dbPath, handle, adapter, targetName, configJson] = args;
+    if (!dbPath || !handle || !adapter || !targetName) usage();
+    let config = {};
+    if (configJson !== undefined) {
+      const parsed = JSON.parse(configJson);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('configJson must be a JSON object');
+      }
+      config = parsed;
+    }
+    if (process.env.QK_INDICATOR_TOKEN) {
+      if (adapter === 'voicemonkey') config.token = process.env.QK_INDICATOR_TOKEN;
+      if (adapter === 'webhook') config.authToken = process.env.QK_INDICATOR_TOKEN;
+    }
+    const store = openSqliteStore(dbPath);
+    try {
+      const domain = createDomain(store);
+      const user = domain.getPrincipalByHandle(handle);
+      if (!user) throw new Error('Handle not found');
+      const id = domain.upsertIndicatorTarget(user.id, {
+        adapter: /** @type {'mock' | 'voicemonkey' | 'webhook'} */ (adapter),
+        targetName,
+        config,
+      });
+      console.log(JSON.stringify({ ok: true, id, handle: user.handle, adapter, targetName }));
+    } finally {
+      store.close();
+    }
+    break;
+  }
+  case 'list-indicators': {
+    const [dbPath, handle] = args;
+    if (!dbPath || !handle) usage();
+    const store = openSqliteStore(dbPath);
+    try {
+      const domain = createDomain(store);
+      const user = domain.getPrincipalByHandle(handle);
+      if (!user) throw new Error('Handle not found');
+      const targets = domain.listIndicatorTargets(user.id).map(redactIndicatorTarget);
+      console.log(JSON.stringify({ ok: true, handle: user.handle, targets }));
     } finally {
       store.close();
     }

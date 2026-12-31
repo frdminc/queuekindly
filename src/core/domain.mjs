@@ -26,7 +26,13 @@ export const WEB_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const URGENT_WINDOW_MS = 60 * 60 * 1000;
 export const ACK_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 export const MAX_MESSAGE_LEN = 500;
-const DUMMY_PASSWORD_HASH = hashPassword('queuekindly-dummy-timing-equalizer');
+let cachedDummyPasswordHash = null;
+function getDummyPasswordHash() {
+  if (!cachedDummyPasswordHash) {
+    cachedDummyPasswordHash = hashPassword('queuekindly-dummy-timing-equalizer');
+  }
+  return cachedDummyPasswordHash;
+}
 
 export class DomainError extends Error {
   /**
@@ -375,12 +381,12 @@ export function createDomain(store, opts = {}) {
     authenticatePassword(handle, password) {
       const h = validateHandle(handle);
       if (!h || typeof password !== 'string') {
-        verifyPassword(typeof password === 'string' ? password : '', DUMMY_PASSWORD_HASH);
+        verifyPassword(typeof password === 'string' ? password : '', getDummyPasswordHash());
         return null;
       }
       const row = store.get(`SELECT * FROM principals WHERE handle = ?`, [h]);
       if (!row) {
-        verifyPassword(password, DUMMY_PASSWORD_HASH);
+        verifyPassword(password, getDummyPasswordHash());
         return null;
       }
       if (!verifyPassword(password, row.password_hash)) return null;
@@ -1368,26 +1374,76 @@ export function createDomain(store, opts = {}) {
       if (!['mock', 'voicemonkey', 'webhook'].includes(input.adapter)) {
         throw new DomainError('invalid_adapter', 'Unsupported indicator adapter.');
       }
-      store.run(
-        `INSERT INTO indicator_targets (id, principal_id, adapter, target_name, config_json, enabled, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           adapter = excluded.adapter,
-           target_name = excluded.target_name,
-           config_json = excluded.config_json,
-           enabled = excluded.enabled,
-           updated_at = excluded.updated_at`,
-        [
-          id,
-          principalId,
-          input.adapter,
-          String(input.targetName).slice(0, 80),
-          JSON.stringify(input.config ?? {}),
-          input.enabled === false ? 0 : 1,
-          ts,
-        ],
-      );
-      return id;
+      const targetName = validateMessageText(input.targetName);
+      if (!targetName || targetName.length > 80) {
+        throw new DomainError('invalid_target_name', 'Target name must be 1-80 characters without control characters.');
+      }
+      if (
+        input.config !== undefined &&
+        (input.config === null || typeof input.config !== 'object' || Array.isArray(input.config))
+      ) {
+        throw new DomainError('invalid_config', 'Indicator target config must be a plain object.');
+      }
+      const enabled = input.enabled !== false;
+      return store.transaction(() => {
+        if (!getPrincipalRow(principalId)) {
+          throw new DomainError('not_found', 'Principal not found.', 404);
+        }
+        store.run(
+          `INSERT INTO indicator_targets (id, principal_id, adapter, target_name, config_json, enabled, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             adapter = excluded.adapter,
+             target_name = excluded.target_name,
+             config_json = excluded.config_json,
+             enabled = excluded.enabled,
+             updated_at = excluded.updated_at`,
+          [
+            id,
+            principalId,
+            input.adapter,
+            targetName,
+            JSON.stringify(input.config ?? {}),
+            enabled ? 1 : 0,
+            ts,
+          ],
+        );
+        if (enabled) {
+          store.run(
+            `INSERT INTO indicator_target_state (target_id, delivered_state, updated_at)
+             VALUES (?, 'unknown', ?)
+             ON CONFLICT(target_id) DO UPDATE SET
+               delivered_state = 'unknown',
+               updated_at = excluded.updated_at`,
+            [id, ts],
+          );
+          const desired = computeDesiredIndicator(principalId);
+          if (desired !== 'off') {
+            const current = store.get(`SELECT * FROM indicator_state WHERE principal_id = ?`, [principalId]);
+            if (!current) {
+              store.run(
+                `INSERT INTO indicator_state (principal_id, desired_state, delivered_state, updated_at) VALUES (?, ?, 'off', ?)`,
+                [principalId, desired, ts],
+              );
+            } else {
+              store.run(
+                `UPDATE indicator_state SET desired_state = ?, delivered_state = 'unknown', updated_at = ? WHERE principal_id = ?`,
+                [desired, ts, principalId],
+              );
+            }
+            store.run(
+              `UPDATE indicator_outbox SET status = 'superseded', completed_at = ? WHERE principal_id = ? AND status = 'pending' AND lease_until <= ?`,
+              [ts, principalId, ts],
+            );
+            store.run(
+              `INSERT INTO indicator_outbox (id, principal_id, desired_state, status, attempts, max_attempts, next_attempt_at, lease_until, created_at)
+               VALUES (?, ?, ?, 'pending', 0, 8, ?, 0, ?)`,
+              [randomUUID(), principalId, desired, ts, ts],
+            );
+          }
+        }
+        return id;
+      });
     },
 
     /** @param {string} principalId */
