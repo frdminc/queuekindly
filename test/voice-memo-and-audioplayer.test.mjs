@@ -679,8 +679,10 @@ test('Cloudflare Worker + DO + mock R2 AUDIO_BUCKET end-to-end voice-memo upload
 test('Both ASK interaction models parse validly with expected intent counts', () => {
   const baseModel = JSON.parse(fs.readFileSync('ask/interaction-model.json', 'utf8'));
   const apModel = JSON.parse(fs.readFileSync('ask/interaction-model-audioplayer.json', 'utf8'));
-  const baseNames = baseModel.interactionModel.languageModel.intents.map((i) => i.name);
-  const apNames = apModel.interactionModel.languageModel.intents.map((i) => i.name);
+  const baseIntents = baseModel.interactionModel.languageModel.intents;
+  const apIntents = apModel.interactionModel.languageModel.intents;
+  const baseNames = baseIntents.map((i) => i.name);
+  const apNames = apIntents.map((i) => i.name);
 
   assert.equal(baseModel.interactionModel.languageModel.invocationName, 'queue kindly');
   assert.equal(apModel.interactionModel.languageModel.invocationName, 'queue kindly');
@@ -688,6 +690,45 @@ test('Both ASK interaction models parse validly with expected intent counts', ()
   assert.equal(apNames.length, 18);
   assert.ok(apNames.includes('AMAZON.PauseIntent'));
   assert.ok(apNames.includes('AMAZON.ResumeIntent'));
+
+  const expectedListenSamples = [
+    'listen to letters',
+    'listen to messages',
+    'play my messages',
+    'play messages',
+    'check queue',
+  ];
+  for (const [label, intents] of [
+    ['base', baseIntents],
+    ['audioplayer', apIntents],
+  ]) {
+    const listen = intents.find((i) => i.name === 'ListenIntent');
+    assert.deepEqual(listen?.samples, expectedListenSamples, `${label} ListenIntent samples mismatch`);
+    assert.equal(listen?.samples.includes('play'), false, `${label} must not include bare "play"`);
+
+    const seenSamples = new Map();
+    for (const intent of intents) {
+      for (const sample of intent.samples ?? []) {
+        const norm = sample.trim().toLowerCase().replace(/\s+/g, ' ');
+        assert.equal(
+          seenSamples.has(norm),
+          false,
+          `${label} duplicate/overlapping sample "${norm}" in ${seenSamples.get(norm)} and ${intent.name}`,
+        );
+        seenSamples.set(norm, intent.name);
+      }
+    }
+  }
+
+  // Keep all 16 shared intents strictly synchronized between base and AudioPlayer models.
+  const apByName = new Map(apIntents.map((i) => [i.name, i]));
+  for (const baseIntent of baseIntents) {
+    assert.deepEqual(
+      apByName.get(baseIntent.name),
+      baseIntent,
+      `Shared intent ${baseIntent.name} drifted between base and audioplayer models`,
+    );
+  }
 });
 
 test('Multi-recipient queued household announce, shared-blob prune safety, APL Play memo, MarkHeard count, and transcript export', async (t) => {
@@ -1313,4 +1354,171 @@ test('CodeRabbit 5111722112: ASK cancel/replace deletes draft audio immediately 
   assert.deepEqual(drained.deleted, [m6.key]);
   assert.equal(drained.remaining, 0);
   assert.equal(await fsBacking.get(m6.key), null);
+});
+
+test('Interrupt-safe paused voice-memo draft re-review on Web (/api/drafts/rereview) and ASK read-back', async (t) => {
+  const dir = tempDir(t);
+  let nowMs = 1_700_000_000_000;
+  const pki = createTestAskPki({ nowMs });
+  const skillId = 'amzn1.ask.skill.rereview-test';
+
+  const srv = createNodeServer({
+    dbPath: path.join(dir, 'qk.sqlite'),
+    audioDir: path.join(dir, 'audio'),
+    audioSigningSecret: 'rereview-hmac-secret-1234567890',
+    publicOrigin: 'https://staging.example.invalid',
+    host: '127.0.0.1',
+    port: 0,
+    allowedSkillIds: [skillId],
+    cookieSecure: false,
+    askVerifierOpts: {
+      fetchCertChain: async () => pki.validChainPem,
+      rootCerts: [pki.rootPem],
+    },
+    now: () => nowMs,
+    logFn: () => {},
+  });
+
+  const alice = srv.domain.createPrincipal({ handle: 'alice', displayName: 'Alice', password: 'alice-password-123' });
+  const bob = srv.domain.createPrincipal({ handle: 'bob', displayName: 'Bob', password: 'bob-password-123', urgentOptIn: true });
+  const carol = srv.domain.createPrincipal({ handle: 'carol', displayName: 'Carol', password: 'carol-password-123', urgentOptIn: true });
+  srv.domain.addContact(alice.id, bob.id, 'Bob', { setDefault: true });
+  srv.domain.addContact(alice.id, carol.id, 'Carol', { setDefault: false });
+  const client = { clientId: 'alexa-test', redirectUri: 'https://layla.amazon.com/api/skill/link/TEST' };
+  const tokA = srv.domain.exchangeOAuthCode({ code: srv.domain.createOAuthCode({ principalId: alice.id, ...client }), ...client }).access_token;
+
+  const addr = await srv.listen();
+  t.after(async () => {
+    try { await srv.close(); } catch {}
+  });
+  const base = `http://127.0.0.1:${addr.port}`;
+  const aliceWeb = await loginAndCsrf(base, 'alice', 'alice-password-123');
+
+  // UI renders paused voice-memo recovery controls and server-side rereview call.
+  const pageHtml = await (await fetch(`${base}/`, { headers: { Cookie: aliceWeb.cookie } })).text();
+  const appJs = await (await fetch(`${base}/app.js`)).text();
+  for (const id of ['paused-voice-box', 'rereview-voice-btn', 'discard-paused-voice-btn']) {
+    assert.ok(pageHtml.includes(`id="${id}"`), `Missing HTML element #${id}`);
+  }
+  assert.ok(appJs.includes('/api/drafts/rereview'));
+
+  // No draft -> 404 no_draft.
+  const emptyRe = await fetch(`${base}/api/drafts/rereview`, {
+    method: 'POST',
+    headers: { Cookie: aliceWeb.cookie, 'X-CSRF-Token': aliceWeb.csrf },
+  });
+  assert.equal(emptyRe.status, 404);
+  assert.equal((await emptyRe.json()).code, 'no_draft');
+
+  // Upload uncaptioned MP3 voice memo (12s) -> confirmationActive: true.
+  const up = await (
+    await fetch(`${base}/api/drafts/voice-memo`, {
+      method: 'POST',
+      headers: {
+        Cookie: aliceWeb.cookie,
+        'X-CSRF-Token': aliceWeb.csrf,
+        'Content-Type': 'application/octet-stream',
+        'X-QK-Recipient-Id': bob.id,
+        'X-QK-Duration-Ms': '12000',
+      },
+      body: makeMp3Bytes(64),
+    })
+  ).json();
+  const initialDraft = up.draft;
+  const memoKey = initialDraft.audioKey;
+
+  const st1 = await (await fetch(`${base}/api/state`, { headers: { Cookie: aliceWeb.cookie } })).json();
+  assert.equal(st1.draft.confirmationActive, true);
+
+  // Expire 30s review window: draft + audio preview survive, Deliver fails closed.
+  nowMs += 31_000;
+  const st2 = await (await fetch(`${base}/api/state`, { headers: { Cookie: aliceWeb.cookie } })).json();
+  assert.equal(st2.draft.confirmationActive, false);
+  assert.equal((await fetch(`${base}/api/drafts/audio`, { headers: { Cookie: aliceWeb.cookie } })).status, 200);
+  const expDel = await (
+    await fetch(`${base}/api/drafts/deliver`, {
+      method: 'POST',
+      headers: { Cookie: aliceWeb.cookie, 'X-CSRF-Token': aliceWeb.csrf, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ draftId: initialDraft.id, revision: initialDraft.revision, nonce: initialDraft.nonce }),
+    })
+  ).json();
+  assert.equal(expDel.status, 'review_required');
+  assert.equal(expDel.reason, 'expired');
+
+  // Re-review requires CSRF (403 without token).
+  const noCsrf = await fetch(`${base}/api/drafts/rereview`, {
+    method: 'POST',
+    headers: { Cookie: aliceWeb.cookie },
+  });
+  assert.equal(noCsrf.status, 403);
+
+  // Re-review with CSRF refreshes confirmationActive, revision, and nonce while preserving audioKey.
+  const reRes = await fetch(`${base}/api/drafts/rereview`, {
+    method: 'POST',
+    headers: { Cookie: aliceWeb.cookie, 'X-CSRF-Token': aliceWeb.csrf },
+  });
+  assert.equal(reRes.status, 200);
+  const renewed = (await reRes.json()).draft;
+  assert.equal(renewed.confirmationActive, true);
+  assert.equal(renewed.audioKey, memoKey);
+  assert.equal(renewed.revision, initialDraft.revision + 1);
+  assert.notEqual(renewed.nonce, initialDraft.nonce);
+
+  // Old revision/nonce MUST be rejected; renewed revision/nonce delivers once and preserves blob.
+  const staleDel = await (
+    await fetch(`${base}/api/drafts/deliver`, {
+      method: 'POST',
+      headers: { Cookie: aliceWeb.cookie, 'X-CSRF-Token': aliceWeb.csrf, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ draftId: initialDraft.id, revision: initialDraft.revision, nonce: initialDraft.nonce }),
+    })
+  ).json();
+  assert.equal(staleDel.status, 'review_required');
+
+  const okDel = await (
+    await fetch(`${base}/api/drafts/deliver`, {
+      method: 'POST',
+      headers: { Cookie: aliceWeb.cookie, 'X-CSRF-Token': aliceWeb.csrf, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ draftId: renewed.id, revision: renewed.revision, nonce: renewed.nonce }),
+    })
+  ).json();
+  assert.equal(okDel.status, 'sent');
+  assert.ok(await srv.audioStore.get(memoKey));
+
+  // ASK voice read-back for uncaptioned voice memo (ReviewDraftIntent) avoids broken ": .".
+  const makeAsk = (req) => ({
+    version: '1.0',
+    session: { sessionId: 'rr-sess', application: { applicationId: skillId }, user: { userId: 'ua', accessToken: tokA } },
+    context: { System: { application: { applicationId: skillId }, user: { userId: 'ua', accessToken: tokA }, device: { supportedInterfaces: {} } } },
+    request: { timestamp: new Date(nowMs).toISOString(), ...req },
+  });
+  const key2 = buildAudioKey(alice.id, 'ask-rb-1', 'mp3');
+  await srv.audioStore.put(key2, makeMp3Bytes(48), { contentType: 'audio/mpeg' });
+  srv.domain.saveDraft(alice.id, { kind: 'voice_memo', audioKey: key2, audioMime: 'audio/mpeg', audioDurationMs: 12000, recipientId: bob.id, mode: 'web' });
+  const rb1 = await (await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'IntentRequest', requestId: 'rr-1', intent: { name: 'ReviewDraftIntent', slots: {} } }))).json();
+  assert.equal(rb1.response.outputSpeech.ssml, '<speak>Voice memo to Bob (0:12). Deliver or cancel.</speak>');
+
+  // ASK ComposeIntent on urgent captioned multi-recipient voice memo includes urgency, duration, and caption, then DeliverIntent sends both copies.
+  const key3 = buildAudioKey(alice.id, 'ask-rb-2', 'mp3');
+  await srv.audioStore.put(key3, makeMp3Bytes(48), { contentType: 'audio/mpeg' });
+  srv.domain.saveDraft(alice.id, {
+    kind: 'voice_memo',
+    audioKey: key3,
+    audioMime: 'audio/mpeg',
+    audioDurationMs: 8000,
+    text: 'Dinner at six',
+    recipientId: 'all',
+    urgent: true,
+    mode: 'web',
+  });
+  const rb2 = await (await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'IntentRequest', requestId: 'rr-2', intent: { name: 'ComposeIntent', slots: {} } }))).json();
+  assert.match(
+    rb2.response.outputSpeech.ssml,
+    /^<speak>Urgent\. Voice memo to All household \(2\): (Bob, Carol|Carol, Bob) \(0:08\): Dinner at six\. Deliver or cancel\.<\/speak>$/,
+  );
+
+  const delAsk = await (await signAskPost(base, pki, skillId, nowMs, makeAsk({ type: 'IntentRequest', requestId: 'rr-3', intent: { name: 'DeliverIntent', slots: {} } }))).json();
+  assert.equal(delAsk.response.outputSpeech.ssml, '<speak>Sent.</speak>');
+  assert.equal(srv.domain.getInbox(bob.id).length, 2);
+  assert.equal(srv.domain.getInbox(carol.id).length, 1);
+  assert.ok(await srv.audioStore.get(key3));
 });

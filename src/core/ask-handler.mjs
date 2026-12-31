@@ -346,6 +346,25 @@ function buildAplDirective(domain, principal, view, opts) {
 }
 
 /**
+ * Format exact voice read-back for text or voice-memo drafts (including urgency & duration).
+ * @param {any} draft
+ */
+function formatDraftReadBack(draft) {
+  const prefix = draft.urgent ? 'Urgent. ' : '';
+  if (draft.kind === 'voice_memo') {
+    const dur = formatDuration(draft.audioDurationMs);
+    const durPart = dur ? ` (${dur})` : '';
+    const caption = typeof draft.text === 'string' ? draft.text.trim() : '';
+    if (caption) {
+      const suffix = /[.!?]$/.test(caption) ? '' : '.';
+      return `${prefix}Voice memo to ${draft.recipientLabel}${durPart}: ${caption}${suffix} Deliver or cancel.`;
+    }
+    return `${prefix}Voice memo to ${draft.recipientLabel}${durPart}. Deliver or cancel.`;
+  }
+  return `${prefix}${formatReadBack(draft.recipientLabel, draft.text)}`;
+}
+
+/**
  * Resolve default recipient label for terse voice read-back.
  * @param {ReturnType<import('./domain.mjs').createDomain>} domain
  * @param {any} principal
@@ -630,7 +649,7 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
         const existing = domain.getDraft(principal.id);
         if (existing) {
           const renewed = domain.reviewExistingDraft(principal.id, { mode: 'voice', sessionId });
-          reply = buildResponse(formatReadBack(renewed.recipientLabel, renewed.text), {
+          reply = buildResponse(formatDraftReadBack(renewed), {
             listen: true,
             visual: apl('review', { draft: renewed }),
           });
@@ -681,8 +700,7 @@ export function handleAskEnvelope(domain, envelope, opts = {}) {
         if (!renewed) {
           reply = buildResponse('No draft.', { visual: apl('home') });
         } else {
-          const prefix = renewed.urgent ? 'Urgent. ' : '';
-          reply = buildResponse(`${prefix}${formatReadBack(renewed.recipientLabel, renewed.text)}`, {
+          reply = buildResponse(formatDraftReadBack(renewed), {
             listen: true,
             visual: apl('review', { draft: renewed }),
           });

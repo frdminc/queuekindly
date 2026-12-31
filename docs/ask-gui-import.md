@@ -6,15 +6,27 @@
 - **Phase 2 voice-memo playback (`AudioPlayer` ON, use only when approved):** [`ask/interaction-model-audioplayer.json`](../ask/interaction-model-audioplayer.json) — 18 intents, 1 slot (exact same model plus `AMAZON.PauseIntent` and `AMAZON.ResumeIntent`).
 - **Do NOT import:** root `interaction-model.json` (legacy v0.1 offline prototype fixture kept only for `prototype.test.mjs`).
 
-## Current Verified State (Build #3, P&C & Skill Preview Saved)
+## Current Verified State (Build #5, `AudioPlayer` Dev Manifest Saved — NLU Only)
 
 - Existing Development skill `"Queue Kindly"` (`English (US)`, `Custom`, `Provision your own`).
-- `ask/interaction-model.json` saved (16 intents, 1 slot) and APL enabled/saved for **Hub Round** and **Landscape Small/Medium/Large**.
-- **Build #3 passed** with zero displayed errors/warnings.
+- **Build #5 passed** (`2026-12-31`, 1:59 PM) with the optional **18-intent** `ask/interaction-model-audioplayer.json` (`AudioPlayer` development interface manifest saved; APL enabled/saved for **Hub Round** and **Landscape Small/Medium/Large**), adding `"play my messages"` and `"play messages"` to `ListenIntent` (omitting bare `"play"` to avoid colliding with `AMAZON.ResumeIntent` or `AgainIntent`; both canonical models stay strictly synchronized across all 16 shared intents).
+- **Build #5 Utterance Profiler check (NLU only — NOT a live playback/recording/replay test):**
+  - `"play my messages"` → `ListenIntent`
+  - `"play messages"` → `ListenIntent`
+  - `"listen to messages"` → `ListenIntent`
+  - `"again"` → `AgainIntent`
+  - `"play again"` → `AgainIntent` *(optional synthetic NLU check; not replay, endpoint, playback, capture, or private-stream compliance evidence)*
+  - `"pause"` → `AMAZON.PauseIntent`
+  - `"resume"` → `AMAZON.ResumeIntent`
+  - `"deliver"` → `DeliverIntent`
+  - *(Prior Build #4 baseline had mapped `"play my messages"` to `AMAZON.FallbackIntent`, which triggered this fix.)*
 - **Privacy & Compliance saved** (including **Export Compliance** checked following operator legal confirmation; `Purchases: No`, `Shopping Actions: No`, `Personal Information: Yes`, `Children <13: No`, `Advertising: No`).
 - **Distribution → Skill Preview saved** with Build #3 text-only development copy, corrected examples, category **`Social - Friends & Family`**, and generic `108x108` / `512x512` placeholder icons. *(Revise copy for voice memos before release; text-only copy is not evidence of Echo capture or deferred automatic playback.)*
-- **`Certification > Validation` now reports 1 remaining fix:** a **live `en-US` Privacy Policy URL** (`/privacy` is implemented locally and reconciled to runtime data flows, awaiting approved HTTPS staging domain).
-- `AudioPlayer`, simulator/device testing, endpoint, Account Linking, Beta, certification submission, and publication remain **off**.
+- **`Certification > Validation` still reports 1 remaining fix:** a **live `en-US` Privacy Policy URL** (`/privacy` is implemented locally and reconciled to runtime data flows, awaiting approved HTTPS staging domain).
+- **Untested / off:** endpoint, Account Linking, Beta, certification submission, publication, live voice-memo playback, Echo/Silk capture, automatic playback, and private-stream compliance remain **untested** and **off**.
+
+### Remaining Unverified Voice & Acoustic Checks
+- Background-noise / ambiguous utterances and real-device acoustics remain unverified until hardware trials.
 
 ## Step-by-Step Next GUI Checklist (When Operator Approves Each Gate)
 

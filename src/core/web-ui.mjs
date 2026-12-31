@@ -235,10 +235,22 @@ export const APP_JS = `
     currentDraft = data.draft;
     var reviewBox = document.getElementById('review-box');
     var composeBox = document.getElementById('compose-box');
+    var pausedVoiceBox = document.getElementById('paused-voice-box');
+    var pausedVoiceAudio = document.getElementById('paused-voice-audio');
+    var pausedVoiceFormat = document.getElementById('paused-voice-format');
+    var pausedVoiceCaption = document.getElementById('paused-voice-caption');
     var reviewAudio = document.getElementById('review-audio');
     var reviewFormat = document.getElementById('review-format');
     var editBtn = document.getElementById('edit-btn');
-    if (currentDraft && currentDraft.confirmedUntil > Date.now()) {
+    var isConfirmed = Boolean(
+      currentDraft &&
+        (currentDraft.confirmationActive !== undefined
+          ? currentDraft.confirmationActive
+          : currentDraft.confirmedUntil > Date.now())
+    );
+    if (isConfirmed) {
+      pausedVoiceAudio.removeAttribute('src');
+      pausedVoiceBox.classList.add('hidden');
       var labelPrefix = currentDraft.kind === 'voice_memo' ? 'Voice memo to ' : 'To ';
       document.getElementById('review-recipient').textContent = labelPrefix + currentDraft.recipientLabel + (currentDraft.urgent ? ' (URGENT)' : '');
       document.getElementById('review-text').textContent = currentDraft.text || (currentDraft.kind === 'voice_memo' ? '(No caption)' : '');
@@ -256,9 +268,27 @@ export const APP_JS = `
       reviewBox.classList.remove('hidden');
       composeBox.classList.add('hidden');
     } else {
-      if (currentDraft && currentDraft.kind !== 'voice_memo' && !document.getElementById('note-text').value) {
-        document.getElementById('note-text').value = currentDraft.text;
-        document.getElementById('note-urgent').checked = Boolean(currentDraft.urgent);
+      if (currentDraft && currentDraft.kind === 'voice_memo') {
+        document.getElementById('paused-voice-recipient').textContent =
+          'Voice memo to ' + currentDraft.recipientLabel + (currentDraft.urgent ? ' (URGENT)' : '');
+        clearEl(pausedVoiceFormat);
+        renderFormatBadge(pausedVoiceFormat, Boolean(currentDraft.echoPlayable));
+        pausedVoiceAudio.src = '/api/drafts/audio?rev=' + encodeURIComponent(String(currentDraft.revision));
+        if (currentDraft.text) {
+          pausedVoiceCaption.textContent = currentDraft.text;
+          pausedVoiceCaption.classList.remove('hidden');
+        } else {
+          pausedVoiceCaption.textContent = '';
+          pausedVoiceCaption.classList.add('hidden');
+        }
+        pausedVoiceBox.classList.remove('hidden');
+      } else {
+        pausedVoiceAudio.removeAttribute('src');
+        pausedVoiceBox.classList.add('hidden');
+        if (currentDraft && currentDraft.kind !== 'voice_memo' && !document.getElementById('note-text').value) {
+          document.getElementById('note-text').value = currentDraft.text;
+          document.getElementById('note-urgent').checked = Boolean(currentDraft.urgent);
+        }
       }
       reviewAudio.removeAttribute('src');
       reviewAudio.classList.add('hidden');
@@ -417,6 +447,18 @@ export const APP_JS = `
   document.getElementById('cancel-btn').addEventListener('click', function () {
     api('POST', '/api/drafts/cancel', {})
       .then(function () { document.getElementById('note-text').value = ''; setStatus('Cancelled.'); return refresh(); })
+      .catch(function (err) { setStatus(err.message); });
+  });
+
+  document.getElementById('rereview-voice-btn').addEventListener('click', function () {
+    api('POST', '/api/drafts/rereview', {})
+      .then(function () { setStatus('Listen to your draft, then press Deliver.'); return refresh(); })
+      .catch(function (err) { setStatus(err.message); });
+  });
+
+  document.getElementById('discard-paused-voice-btn').addEventListener('click', function () {
+    api('POST', '/api/drafts/cancel', {})
+      .then(function () { setStatus('Cancelled.'); return refresh(); })
       .catch(function (err) { setStatus(err.message); });
   });
 
@@ -751,6 +793,19 @@ export function renderAppPage(opts) {
         <h2>1. Send a note</h2>
         <p class="meta">Type a short note, press Review, then press Deliver. Nothing sends until you press Deliver.</p>
         <div id="compose-box">
+          <div id="paused-voice-box" class="note-item hidden">
+            <div class="row">
+              <strong id="paused-voice-recipient"></strong>
+              <span id="paused-voice-format"></span>
+            </div>
+            <p class="meta">Saved voice memo draft (review window expired — nothing was sent).</p>
+            <audio id="paused-voice-audio" controls preload="metadata"></audio>
+            <div id="paused-voice-caption" class="note-body hidden"></div>
+            <div class="row">
+              <button id="rereview-voice-btn" type="button">Review saved voice memo</button>
+              <button id="discard-paused-voice-btn" type="button" class="danger">Discard</button>
+            </div>
+          </div>
           <form id="review-form">
             <label for="recipient">To</label>
             <select id="recipient" required></select>

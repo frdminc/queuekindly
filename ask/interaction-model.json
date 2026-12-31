@@ -71,6 +71,8 @@
           "samples": [
             "listen to letters",
             "listen to messages",
+            "play my messages",
+            "play messages",
             "check queue"
           ]
         },

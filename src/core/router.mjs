@@ -373,6 +373,7 @@ export function createAppHandler(opts) {
             echoPlayable: draft.kind === 'voice_memo' ? isEchoPlayableAudioMime(draft.audioMime) : null,
             urgent: draft.urgent,
             confirmedUntil: draft.confirmedUntil,
+            confirmationActive: draft.confirmedUntil > now(),
           }
         : null,
     };
@@ -857,6 +858,20 @@ export function createAppHandler(opts) {
             await opts.onOutboxEnqueued();
           }
           return jsonRes(result.status === 'urgent_rate_limited' ? 429 : 200, result);
+        }
+
+        if (method === 'POST' && pathname === '/api/drafts/rereview') {
+          const draft = domain.reviewExistingDraft(pid, { mode: 'web' });
+          if (!draft) {
+            return jsonRes(404, { error: 'No saved draft to review.', code: 'no_draft' });
+          }
+          return jsonRes(200, {
+            draft: {
+              ...draft,
+              echoPlayable: draft.kind === 'voice_memo' ? isEchoPlayableAudioMime(draft.audioMime) : null,
+              confirmationActive: draft.confirmedUntil > now(),
+            },
+          });
         }
 
         if (method === 'POST' && pathname === '/api/drafts/disarm') {
