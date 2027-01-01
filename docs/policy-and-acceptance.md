@@ -6,7 +6,7 @@
 - **Corrected requirement** (operator, 2026-12-31): *"Users should be able to exchange voice memos, although they can also use TTS and STT. The main function is to act like a queued Alexa announce."*
 - **V1 delivery choice confirmed (`2026-12-31` — Option A):**
   - **Selected for V1 — Option A — Silent arrival + recipient-pulled voice-memo and text playback on demand** (preserves the non-interrupting arrival invariant, fits stock Alexa devices, and requires explicit `Mark heard` acknowledgement).
-  - **Out of V1 scope — Option B — Deferred/scheduled or Focus-Mode-release automatic spoken playback** (still faces unverified Alexa platform and policy constraints for private memos).
+  - **Out of V1 scope — Option B — Deferred/scheduled or Focus-Mode-release automatic spoken playback** (still faces unverified Alexa platform and policy constraints for private memos; optional scheduled queue drain is planned for **V1.5** after V1 staging and Gates 2–4 real-device testing, with the stock-Echo playback adapter explicitly left open — see [§6 below](#6-v15-scheduled-queue-drain-planned--after-v1-staging--gates-24)).
 - Phase 1 implements the **silent-arrival, recipient-pulled STT/TTS + APL text baseline** plus local voice-memo / `AudioPlayer` core (not yet verified live on hardware). Do not claim Option B automatic playback is supported.
 
 ## Naming Direction, Current ASK Skill State & Beta/Certification Rules
@@ -130,6 +130,29 @@ Amazon's [Policy Requirements for an Alexa Skill](https://developer.amazon.com/e
 - Confirm exact Echo Show model/generation and widget availability.
 - Test on device: `EditText` with soft keyboard visibility, `Review` -> `Deliver`, silent touch read, session timeout recovery, stale `Deliver` rejection, zero private content on idle/home view, and Silk browser fallback across Echo Show, phone, Chromebook, and desktop.
 
-### 6. End-of-Queue Website (After Full Production)
-- Build public website at `queuekindly.freedomincluded.org` (deferred until after full production rollout).
-- Include plain-language overview, privacy/non-emergency posture, open-source links (`AGPL-3.0-or-later`), and verified links to peer-reviewed studies demonstrating how brief interruptions impose substantial recovery costs and derail people with ADHD (task switching, working memory disruption, and attention residue).
+### 6. V1.5 Scheduled Queue Drain (Planned — After V1 Staging & Gates 2–4)
+
+- **Timing:** Planned for **V1.5**, right after V1 synthetic Cloudflare staging and Gates 2–4 (Echo acoustic trial, Echo Flex lamp, and Echo Show APL/Silk) acceptance pass, keeping V1 staging unblocked.
+- **User-configurable drain schedule (opt-in, off by default):**
+  - Per-user **permanent** recurring drain times evaluated in the user's configured IANA timezone.
+  - Per-user **temporary** one-time or expiring overrides (for example, drain once at a chosen time today, or skip the next scheduled drain) without modifying permanent defaults.
+- **User-configurable repeat policy (temporary or permanent):**
+  - When a drain window fires and unacknowledged messages exist, attempts repeat every **15 minutes** until acknowledged, defaulting to **4 repeats** (`15 min × 4`).
+  - Both the **repeat interval** and the **repeat count** are user-settable on a **temporary** (next window / expiring override) or **permanent** basis.
+- **Safety & durability invariants:**
+  - Explicit `Mark heard` acknowledgement immediately stops further repeats in that drain window.
+  - Reaching the repeat limit stops further attempts cleanly without ever auto-acknowledging, silencing permanently, or deleting unseen items.
+  - Durable `SqlStore` schedule and attempt state driven by Cloudflare Durable Object Alarms (with Node timer parity), idempotent per-window attempt keys, and explicit Focus Mode precedence rules (defined at V1.5 implementation time).
+- **Stock-Echo multi-device playback adapter (OPEN):**
+  - Explicitly left **open** until after Gates 2–4 real-device Echo/Show testing and/or Amazon Developer Support clarification.
+  - Verified stock-Alexa constraints remain unchanged: no documented public ASK API pushes unsolicited private audio or TTS across all Echo devices on a schedule; SSML `<audio>` forbids customer-specific/sensitive information; Reminders forbid sensitive or unsolicited content on shared devices; Proactive Events (`AMAZON.MessageAlert.Activated`) carry metadata/count only.
+  - Candidate adapters to evaluate at V1.5 kickoff: (1) privacy-first hybrid — auto-play audio/TTS in open Web/Silk clients plus a content-free Echo cue (lamp/Proactive alert or static routine); (2) strict zero-third-party-content — Web/Silk auto-play plus lamp/Proactive cue only; or (3) opt-in third-party Alexa Routine/Announcement bridge (weighing privacy, cost, and reliability trade-offs).
+
+### 7. End-of-Queue Website (After Full Production)
+
+- Build the public website at **`queuekindly.freedomincluded.org`** (using the repository name with dashes removed; deferred until after full production rollout).
+- Include:
+  - Plain-language overview, privacy/non-emergency posture, and open-source links (`AGPL-3.0-or-later`).
+  - **Plain-language (ELI5-style) instructions** for non-technical users and older adults: short active-voice sentences (20 words or fewer), one idea per sentence, consistent terms, literal wording, condition-first steps, one everyday analogy plus where it breaks, causal steps, and a short term map — clear without condescension.
+  - Verified links to peer-reviewed studies demonstrating how brief interruptions impose substantial recovery costs and derail people with ADHD (task switching, working memory disruption, and attention residue).
+  - **Project donate link** (target URL confirmed by the operator before publication) and **optional AI-token donation evaluation** (such as [Buy Me a Tokens](https://buymeatokens.com/)), subject to explicit operator review of terms, privacy, fees, and security before any signup or linking.
